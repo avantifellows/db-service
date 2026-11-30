@@ -4,6 +4,10 @@ on:
   push:
     branches: ["release"]
 
+concurrency:
+  group: production-ec2-deploy
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -39,8 +43,14 @@ jobs:
             sed -i "s|DASHBOARD_PASS=.*|DASHBOARD_PASS=${{ secrets.PRODUCTION_DASHBOARD_PASS }}|" .env || true
 
             #Build and prepare the application first - if this fails, server stays running
-            cd /var/www/html/db-service-prod/ &&
-            sudo git checkout . &&
+            cd /var/www/html/db-service-prod/ || {
+              echo "Failed to enter /var/www/html/db-service-prod/; server NOT restarted" >&2
+              exit 1
+            }
+            sudo git checkout . || {
+              echo "Failed to reset working tree with git checkout; server NOT restarted" >&2
+              exit 1
+            }
             if [ -f /var/www/html/db-service-prod/priv/static/swagger.json ]; then
               sudo rm /var/www/html/db-service/priv/static/swagger.json
             fi
@@ -48,13 +58,14 @@ jobs:
             sudo git pull origin release &&
             sudo MIX_ENV=prod mix deps.get &&
             sudo MIX_ENV=prod mix deps.compile &&
-            sudo MIX_ENV=prod mix ecto.migrate &&
+            sudo MIX_ENV=prod mix compile &&
             sudo MIX_ENV=prod mix phx.swagger.generate &&
             sudo MIX_ENV=prod mix assets.deploy &&
+            sudo MIX_ENV=prod mix ecto.migrate &&
             BUILD_OK=1
 
             if [ "$BUILD_OK" -ne 1 ]; then
-              echo "Build or migration failed; server NOT restarted"
+              echo "Build or migration failed; server NOT restarted" >&2
               exit 1
             fi
 
