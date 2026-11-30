@@ -3,6 +3,7 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
 
   import Dbservice.UsersFixtures
 
+  alias Dbservice.Exams.StudentExamRecord
   alias Dbservice.LmsStudentDocuments
   alias Dbservice.LmsStudentDocuments.LmsStudentDocument
   alias Dbservice.Repo
@@ -190,9 +191,162 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
 
     test "an update that leaves the sessions alone keeps them", %{jee: jee, s1: s1, s2: s2} do
       {:ok, _} =
-        StudentExamRecords.update_student_exam_record(jee, %{application_number: "NEW123"})
+        StudentExamRecords.update_student_exam_record(jee, %{exam_phone: "9876543210"})
 
       assert active_ids(jee) == Enum.sort([s1.id, s2.id])
+    end
+
+    test "setting exam_year from nil to a year keeps acknowledgements", %{
+      jee: jee,
+      s1: s1,
+      s2: s2
+    } do
+      assert jee.exam_year == nil
+
+      {:ok, updated} =
+        StudentExamRecords.update_student_exam_record(jee, %{exam_year: 2027})
+
+      assert updated.exam_year == 2027
+      assert active_ids(updated) == Enum.sort([s1.id, s2.id])
+    end
+
+    test "changing exam_year from a set year to another year retires all acknowledgements", %{
+      jee: jee,
+      s1: s1,
+      s2: s2
+    } do
+      {:ok, with_year} = StudentExamRecords.update_student_exam_record(jee, %{exam_year: 2026})
+      assert active_ids(with_year) == Enum.sort([s1.id, s2.id])
+
+      {:ok, changed} =
+        StudentExamRecords.update_student_exam_record(with_year, %{exam_year: 2027})
+
+      assert changed.exam_year == 2027
+      assert active_ids(changed) == []
+    end
+
+    test "clearing a set exam_year to nil retires all acknowledgements", %{
+      jee: jee,
+      s1: s1,
+      s2: s2
+    } do
+      {:ok, with_year} = StudentExamRecords.update_student_exam_record(jee, %{exam_year: 2026})
+      assert active_ids(with_year) == Enum.sort([s1.id, s2.id])
+
+      {:ok, cleared} =
+        StudentExamRecords.update_student_exam_record(with_year, %{exam_year: nil})
+
+      assert cleared.exam_year == nil
+      assert active_ids(cleared) == []
+    end
+
+    test "whitespace-only or case-only application_number changes keep acknowledgements", %{
+      jee: jee,
+      s1: s1,
+      s2: s2
+    } do
+      {:ok, lower} =
+        StudentExamRecords.update_student_exam_record(jee, %{
+          application_number: String.downcase(jee.application_number)
+        })
+
+      assert active_ids(lower) == Enum.sort([s1.id, s2.id])
+
+      {:ok, padded} =
+        StudentExamRecords.update_student_exam_record(lower, %{
+          application_number: "  #{String.upcase(jee.application_number)}  "
+        })
+
+      assert active_ids(padded) == Enum.sort([s1.id, s2.id])
+    end
+
+    test "a real application_number change retires all acknowledgements", %{jee: jee} do
+      {:ok, _} =
+        StudentExamRecords.update_student_exam_record(jee, %{application_number: "NEW123"})
+
+      assert active_ids(jee) == []
+    end
+
+    test "refuses changing student_id while live acknowledgements exist", %{
+      jee: jee,
+      s1: s1,
+      s2: s2
+    } do
+      {_user, other_student} = student_fixture(%{student_id: "other student for transfer"})
+
+      assert {:error, changeset} =
+               StudentExamRecords.update_student_exam_record(jee, %{
+                 student_id: other_student.id
+               })
+
+      assert {"cannot be changed while the registration has active exam acknowledgements", _} =
+               changeset.errors[:student_id]
+
+      assert Repo.get!(StudentExamRecord, jee.id).student_id == jee.student_id
+      assert active_ids(jee) == Enum.sort([s1.id, s2.id])
+    end
+
+    test "allows changing student_id when there are no live acknowledgements", %{
+      student: student,
+      jee: jee,
+      s1: s1,
+      s2: s2
+    } do
+      {_user, other_student} = student_fixture(%{student_id: "target student for transfer"})
+      empty_reg = registration(student, exam("CUET"), [1])
+
+      assert {:ok, moved_empty} =
+               StudentExamRecords.update_student_exam_record(empty_reg, %{
+                 student_id: other_student.id
+               })
+
+      assert moved_empty.student_id == other_student.id
+
+      # Also allowed once previously linked acknowledgements have been soft-deleted.
+      {:ok, _} = LmsStudentDocuments.soft_delete_lms_student_document(s1)
+      {:ok, _} = LmsStudentDocuments.soft_delete_lms_student_document(s2)
+
+      assert {:ok, moved_jee} =
+               StudentExamRecords.update_student_exam_record(jee, %{
+                 student_id: other_student.id
+               })
+
+      assert moved_jee.student_id == other_student.id
+    end
+
+    test "sending the unchanged student_id with live acknowledgements is allowed", %{
+      jee: jee,
+      s1: s1,
+      s2: s2
+    } do
+      assert {:ok, _} =
+               StudentExamRecords.update_student_exam_record(jee, %{
+                 student_id: jee.student_id,
+                 exam_phone: "9876543210"
+               })
+
+      assert active_ids(jee) == Enum.sort([s1.id, s2.id])
+    end
+
+    test "re-reads the locked row before building the changeset so a stale snapshot cannot retire a new upload",
+         %{student: student, jee: jee} do
+      {:ok, year_2026} = StudentExamRecords.update_student_exam_record(jee, %{exam_year: 2026})
+      # Process A holds this stale snapshot (exam_year: 2026) while Process B
+      # advances the record to 2027 and uploads a 2027 acknowledgement.
+      stale_snapshot = year_2026
+
+      {:ok, year_2027} =
+        StudentExamRecords.update_student_exam_record(year_2026, %{exam_year: 2027})
+
+      {:ok, fresh_doc} =
+        LmsStudentDocuments.create_lms_student_document(ack_attrs(student, year_2027, 1))
+
+      # Applying the same exam_year: 2027 update using the stale 2026 snapshot
+      # must re-read fresh (already 2027) and keep fresh_doc alive.
+      assert {:ok, _} =
+               StudentExamRecords.update_student_exam_record(stale_snapshot, %{exam_year: 2027})
+
+      assert active_ids(year_2027) == [fresh_doc.id]
     end
 
     test "moving it to another exam retires every acknowledgement", %{jee: jee} do
@@ -222,13 +376,44 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
       end
     end
 
-    test "an acknowledgement that lost its registration can still be soft-deleted", %{s1: s1} do
-      Repo.update_all(
-        from(d in LmsStudentDocument, where: d.id == ^s1.id),
-        set: [student_exam_record_id: nil]
-      )
+    test "database CHECK rejects a live exam acknowledgement with no registration", %{
+      student: student,
+      s1: s1
+    } do
+      # Updating a live acknowledgement to clear student_exam_record_id is rejected.
+      assert_raise Postgrex.Error,
+                   ~r/lms_student_documents_exam_acknowledgement_record_check/,
+                   fn ->
+                     Repo.update_all(
+                       from(d in LmsStudentDocument, where: d.id == ^s1.id),
+                       set: [student_exam_record_id: nil]
+                     )
+                   end
+
+      # Inserting a live acknowledgement directly with NULL student_exam_record_id is rejected.
+      assert_raise Postgrex.Error,
+                   ~r/lms_student_documents_exam_acknowledgement_record_check/,
+                   fn ->
+                     Repo.query!(
+                       """
+                       INSERT INTO lms_student_documents
+                         (student_id, document_type, pages, metadata, uploaded_by, student_exam_record_id)
+                       VALUES ($1, 'exam_acknowledgement', '[]'::jsonb, '{}'::jsonb, 'a@b.com', NULL)
+                       """,
+                       [student.id]
+                     )
+                   end
+    end
+
+    test "a soft-deleted acknowledgement that lost its registration stays soft-deletable", %{
+      jee: jee,
+      s1: s1
+    } do
+      {:ok, _} = StudentExamRecords.delete_student_exam_record(jee)
 
       unlinked = Repo.get!(LmsStudentDocument, s1.id)
+      assert unlinked.student_exam_record_id == nil
+      assert unlinked.deleted_at != nil
       assert {:ok, deleted} = LmsStudentDocuments.soft_delete_lms_student_document(unlinked)
       assert deleted.deleted_at
     end

@@ -1,0 +1,214 @@
+defmodule Dbservice.ExamAcknowledgementConcurrencyTest do
+  use ExUnit.Case, async: false
+
+  import Ecto.Query
+  import Dbservice.UsersFixtures
+
+  alias Dbservice.Exams.StudentExamRecord
+  alias Dbservice.LmsStudentDocuments
+  alias Dbservice.LmsStudentDocuments.LmsStudentDocument
+  alias Dbservice.Repo
+  alias Dbservice.StudentExamRecordHistory
+  alias Dbservice.StudentExamRecords
+
+  @page %{
+    "s3_key" => "lms-documents/students/1/exam_acknowledgement/abc/page-1.pdf",
+    "page_number" => 1,
+    "mime_type" => "application/pdf",
+    "byte_size" => 120_000
+  }
+
+  defp create_exam(name) do
+    {:ok, exam} = Dbservice.Exams.create_exam(%{name: "#{name} #{System.unique_integer()}"})
+    exam
+  end
+
+  defp ack_attrs(student, record, session) do
+    %{
+      student_id: student.id,
+      document_type: "exam_acknowledgement",
+      pages: [@page],
+      uploaded_by: "teacher@avantifellows.org",
+      student_exam_record_id: record.id,
+      exam_session: session
+    }
+  end
+
+  defp run_barrier_race(fun_a, fun_b) do
+    parent = self()
+
+    task_a =
+      Task.async(fn ->
+        Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+          send(parent, {:ready, self()})
+          receive do: (:go -> fun_a.())
+        end)
+      end)
+
+    task_b =
+      Task.async(fn ->
+        Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+          send(parent, {:ready, self()})
+          receive do: (:go -> fun_b.())
+        end)
+      end)
+
+    pids =
+      for _ <- 1..2 do
+        assert_receive {:ready, pid}
+        pid
+      end
+
+    Enum.each(pids, &send(&1, :go))
+    {Task.await(task_a), Task.await(task_b)}
+  end
+
+  defp cleanup_unboxed_records(user_id, student_id, exam_id) do
+    Repo.transaction(fn ->
+      Repo.query!(
+        "ALTER TABLE student_exam_record_history DISABLE TRIGGER student_exam_record_history_immutable"
+      )
+
+      Repo.query!("DELETE FROM student_exam_record_history WHERE student_id = $1", [student_id])
+
+      Repo.query!(
+        "ALTER TABLE student_exam_record_history ENABLE TRIGGER student_exam_record_history_immutable"
+      )
+
+      Repo.query!("DELETE FROM lms_student_documents WHERE student_id = $1", [student_id])
+      Repo.query!("DELETE FROM student_exam_record WHERE student_id = $1", [student_id])
+      Repo.query!("DELETE FROM student WHERE id = $1", [student_id])
+      Repo.query!(~s(DELETE FROM "user" WHERE id = $1), [user_id])
+      Repo.query!("DELETE FROM exam WHERE id = $1", [exam_id])
+    end)
+  end
+
+  test "racing an upload against unticking that session never leaves a live file in an unticked session" do
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      for _ <- 1..5 do
+        {user, student} =
+          student_fixture(%{student_id: "conc-#{System.unique_integer([:positive])}"})
+
+        ex = create_exam("JEE Conc")
+
+        {:ok, jee} =
+          StudentExamRecords.create_student_exam_record(%{
+            student_id: student.id,
+            exam_id: ex.id,
+            application_number: "APP#{System.unique_integer([:positive])}",
+            sessions_applied: [1, 2]
+          })
+
+        try do
+          {untick_result, upload_result} =
+            run_barrier_race(
+              fn ->
+                StudentExamRecords.update_student_exam_record(jee, %{sessions_applied: [1]})
+              end,
+              fn ->
+                LmsStudentDocuments.create_lms_student_document(ack_attrs(student, jee, 2))
+              end
+            )
+
+          assert {:ok, %StudentExamRecord{sessions_applied: [1]}} = untick_result
+
+          # Invariant: no live acknowledgement may exist for the unticked session 2.
+          live_s2 =
+            LmsStudentDocument
+            |> where(
+              [d],
+              d.student_exam_record_id == ^jee.id and d.exam_session == 2 and is_nil(d.deleted_at)
+            )
+            |> Repo.all()
+
+          assert live_s2 == []
+
+          case upload_result do
+            {:ok, doc} ->
+              # Upload acquired the row lock first, so the untick must have retired it.
+              assert Repo.get!(LmsStudentDocument, doc.id).deleted_at != nil
+              history = StudentExamRecordHistory.list_for_record(jee.id)
+
+              assert Enum.any?(history, fn h ->
+                       h.action == "document_retired" and h.document_id == doc.id and
+                         h.changes["reason"] == "session_unticked"
+                     end)
+
+            {:error, %Ecto.Changeset{} = changeset} ->
+              # Untick acquired the row lock first, so the upload was rejected.
+              assert changeset.errors[:exam_session]
+          end
+        after
+          cleanup_unboxed_records(user.id, student.id, ex.id)
+        end
+      end
+    end)
+  end
+
+  test "racing an upload against a year change serializes cleanly and always retires prior-year files" do
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      for _ <- 1..5 do
+        {user, student} =
+          student_fixture(%{student_id: "conc-yr-#{System.unique_integer([:positive])}"})
+
+        ex = create_exam("JEE Conc Year")
+
+        {:ok, jee} =
+          StudentExamRecords.create_student_exam_record(%{
+            student_id: student.id,
+            exam_id: ex.id,
+            application_number: "APP#{System.unique_integer([:positive])}",
+            sessions_applied: [1, 2],
+            exam_year: 2026
+          })
+
+        {:ok, existing_s2} =
+          LmsStudentDocuments.create_lms_student_document(ack_attrs(student, jee, 2))
+
+        try do
+          {year_result, upload_result} =
+            run_barrier_race(
+              fn -> StudentExamRecords.update_student_exam_record(jee, %{exam_year: 2027}) end,
+              fn ->
+                LmsStudentDocuments.create_lms_student_document(ack_attrs(student, jee, 1))
+              end
+            )
+
+          assert {:ok, %StudentExamRecord{exam_year: 2027}} = year_result
+          assert {:ok, uploaded_s1} = upload_result
+
+          # The pre-existing 2026 acknowledgement must always be retired.
+          assert Repo.get!(LmsStudentDocument, existing_s2.id).deleted_at != nil
+
+          stored_s1 = Repo.get!(LmsStudentDocument, uploaded_s1.id)
+          history = StudentExamRecordHistory.list_for_record(jee.id)
+
+          added_idx =
+            Enum.find_index(
+              history,
+              &(&1.action == "document_added" and &1.document_id == uploaded_s1.id)
+            )
+
+          updated_idx =
+            Enum.find_index(
+              history,
+              &(&1.action == "updated" and &1.changes["exam_year"] == [2026, 2027])
+            )
+
+          if added_idx < updated_idx do
+            assert stored_s1.deleted_at != nil
+
+            assert Enum.any?(history, fn h ->
+                     h.action == "document_retired" and h.document_id == uploaded_s1.id and
+                       h.changes["reason"] == "year_changed"
+                   end)
+          else
+            assert stored_s1.deleted_at == nil
+          end
+        after
+          cleanup_unboxed_records(user.id, student.id, ex.id)
+        end
+      end
+    end)
+  end
+end

@@ -47,6 +47,9 @@ defmodule Dbservice.LmsStudentDocuments.LmsStudentDocument do
     |> validate_exam_link()
     |> foreign_key_constraint(:student_exam_record_id)
     |> check_constraint(:exam_session, name: :lms_student_documents_exam_session_check)
+    |> check_constraint(:student_exam_record_id,
+      name: :lms_student_documents_exam_acknowledgement_record_check
+    )
     |> unique_constraint(:student_exam_record_id,
       name: :lms_student_documents_active_exam_slot_index,
       message: "already has a current document for this session"

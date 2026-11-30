@@ -28,6 +28,17 @@ defmodule DbserviceWeb.SwaggerSchema.LmsStudentDocument do
             )
 
             uploaded_by(:string, "Email of the uploading user", required: true)
+
+            history_source(
+              :string,
+              "Optional caller or screen name (e.g. exams_tab, bl_jee_form) recorded in student_exam_record_history for exam acknowledgements; not stored on the document"
+            )
+
+            history_actor_email(
+              :string,
+              "Optional email of the user making the change, recorded in student_exam_record_history for exam acknowledgements (falls back to uploaded_by on upload); not stored on the document"
+            )
+
             deleted_at(:string, "Soft-delete timestamp", format: "ISO-8601")
             inserted_at(:string, "Created timestamp", format: "ISO-8601")
             updated_at(:string, "Updated timestamp", format: "ISO-8601")
