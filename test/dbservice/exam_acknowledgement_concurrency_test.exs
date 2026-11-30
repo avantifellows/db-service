@@ -211,4 +211,77 @@ defmodule Dbservice.ExamAcknowledgementConcurrencyTest do
       end
     end)
   end
+
+  test "A1 FOR UPDATE lock forces a concurrent year update to re-read an in-flight year change and retire acknowledgements" do
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      {user, student} =
+        student_fixture(%{student_id: "conc-a1-#{System.unique_integer([:positive])}"})
+
+      ex = create_exam("JEE Conc A1")
+
+      {:ok, record} =
+        StudentExamRecords.create_student_exam_record(%{
+          student_id: student.id,
+          exam_id: ex.id,
+          application_number: "APP#{System.unique_integer([:positive])}",
+          sessions_applied: [1],
+          exam_year: nil
+        })
+
+      {:ok, doc} =
+        LmsStudentDocuments.create_lms_student_document(ack_attrs(student, record, 1))
+
+      try do
+        parent = self()
+
+        # Process A locks the row, sets exam_year = 2026 inside an uncommitted
+        # transaction, signals the parent, sleeps 500ms, then commits.
+        process_a =
+          Task.async(fn ->
+            Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+              Repo.transaction(fn ->
+                Repo.query!(
+                  "SELECT id FROM student_exam_record WHERE id = $1 FOR UPDATE",
+                  [record.id]
+                )
+
+                Repo.query!(
+                  "UPDATE student_exam_record SET exam_year = 2026 WHERE id = $1",
+                  [record.id]
+                )
+
+                send(parent, :a_locked_and_updated)
+                Process.sleep(500)
+              end)
+            end)
+          end)
+
+        assert_receive :a_locked_and_updated, 5_000
+
+        # Process B runs while Process A holds the row lock with uncommitted
+        # exam_year = 2026. Without FOR UPDATE in lock_record/1, B would read
+        # exam_year = NULL before blocking at UPDATE and mistakenly keep doc.
+        process_b =
+          Task.async(fn ->
+            Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+              StudentExamRecords.update_student_exam_record(record, %{exam_year: 2027})
+            end)
+          end)
+
+        assert {:ok, _} = Task.await(process_a, 10_000)
+        assert {:ok, %StudentExamRecord{exam_year: 2027}} = Task.await(process_b, 10_000)
+
+        assert Repo.get!(LmsStudentDocument, doc.id).deleted_at != nil
+
+        history = StudentExamRecordHistory.list_for_record(record.id)
+
+        assert Enum.any?(history, fn h ->
+                 h.action == "document_retired" and h.document_id == doc.id and
+                   h.changes["reason"] == "year_changed"
+               end)
+      after
+        cleanup_unboxed_records(user.id, student.id, ex.id)
+      end
+    end)
+  end
 end

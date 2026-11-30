@@ -34,6 +34,7 @@ defmodule Dbservice.StudentExamRecordHistory do
   ]
 
   @password_fields [:application_password, :application_password_ciphertext]
+  @max_metadata_length 255
 
   @doc """
   Extracts optional `history_source` and `history_actor_email` params from a
@@ -286,8 +287,14 @@ defmodule Dbservice.StudentExamRecordHistory do
 
   defp normalize_optional_string(value) when is_binary(value) do
     case String.trim(value) do
-      "" -> nil
-      trimmed -> trimmed
+      "" ->
+        nil
+
+      trimmed when byte_size(trimmed) <= @max_metadata_length ->
+        trimmed
+
+      trimmed ->
+        trimmed |> String.codepoints() |> Enum.take(@max_metadata_length) |> Enum.join()
     end
   end
 

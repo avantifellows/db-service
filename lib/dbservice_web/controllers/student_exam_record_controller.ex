@@ -189,15 +189,29 @@ defmodule DbserviceWeb.StudentExamRecordController do
   defp update_existing_student_exam_record(conn, existing_student_exam_record, params) do
     history_opts = StudentExamRecordHistory.extract_opts(params)
 
-    with {:ok, %StudentExamRecord{} = student_exam_record} <-
-           StudentExamRecords.update_student_exam_record(
+    with {:ok, {outcome, %StudentExamRecord{} = student_exam_record}} <-
+           StudentExamRecords.upsert_existing_student_exam_record(
              existing_student_exam_record,
              params,
              history_opts
            ) do
-      conn
-      |> put_status(:ok)
-      |> render(:show, student_exam_record: student_exam_record)
+      render_upsert_outcome(conn, outcome, student_exam_record)
     end
+  end
+
+  defp render_upsert_outcome(conn, :updated, student_exam_record) do
+    conn
+    |> put_status(:ok)
+    |> render(:show, student_exam_record: student_exam_record)
+  end
+
+  defp render_upsert_outcome(conn, :created, student_exam_record) do
+    conn
+    |> put_status(:created)
+    |> put_resp_header(
+      "location",
+      ~p"/api/student-exam-record/#{student_exam_record}"
+    )
+    |> render(:show, student_exam_record: student_exam_record)
   end
 end

@@ -197,5 +197,63 @@ defmodule DbserviceWeb.StudentExamRecordControllerTest do
       assert %{"errors" => %{"student_id" => [msg]}} = resp
       assert msg =~ "active exam acknowledgements"
     end
+
+    test "redacts password ciphertext across real Exams-tab create and update payloads", %{
+      conn: conn,
+      student: student,
+      exam: exam
+    } do
+      cipher1 = "AQICAHhGaXJzdEV4YW1zVGFiQ2lwaGVydGV4dDE="
+      cipher2 = "AQICAHhTZWNvbmRFeGFtc1RhYkNpcGhlcnRleHQy"
+      number = "APP-PW-#{System.unique_integer([:positive])}"
+
+      # 1. Create the way af_lms does: application_password: nil + ciphertext.
+      created =
+        post(conn, ~p"/api/student-exam-record", %{
+          student_id: student.id,
+          exam_id: exam.id,
+          application_number: number,
+          application_password: nil,
+          application_password_ciphertext: cipher1,
+          history_source: "exams_tab",
+          history_actor_email: "teacher@avantifellows.org"
+        })
+        |> json_response(201)
+
+      record_id = created["id"]
+
+      # 2. First update echoing the same ciphertext while editing exam_phone.
+      patch(conn, ~p"/api/student-exam-record/#{record_id}", %{
+        exam_phone: "9876543210",
+        application_password: nil,
+        application_password_ciphertext: cipher1,
+        history_source: "exams_tab",
+        history_actor_email: "teacher@avantifellows.org"
+      })
+      |> json_response(200)
+
+      # 3. Second update rotating to a different ciphertext.
+      patch(conn, ~p"/api/student-exam-record/#{record_id}", %{
+        application_password: nil,
+        application_password_ciphertext: cipher2,
+        history_source: "exams_tab",
+        history_actor_email: "teacher@avantifellows.org"
+      })
+      |> json_response(200)
+
+      history = StudentExamRecordHistory.list_for_record(record_id)
+      assert Enum.map(history, & &1.action) == ["created", "updated", "updated"]
+
+      [created_entry, phone_entry, rotated_entry] = history
+
+      assert created_entry.changes["application_password"] == "changed"
+      assert phone_entry.changes == %{"exam_phone" => [nil, "9876543210"]}
+      assert rotated_entry.changes == %{"application_password" => "changed"}
+
+      serialized = Jason.encode!(Enum.map(history, & &1.changes))
+      refute String.contains?(serialized, cipher1)
+      refute String.contains?(serialized, cipher2)
+      refute String.contains?(serialized, "application_password_ciphertext")
+    end
   end
 end

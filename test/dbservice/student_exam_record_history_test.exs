@@ -92,6 +92,41 @@ defmodule Dbservice.StudentExamRecordHistoryTest do
       assert entry.actor_email == nil
     end
 
+    test "truncates over-long history_actor_email and history_source to 255 characters", %{
+      student: student,
+      jee: jee
+    } do
+      long_email = String.duplicate("a", 290) <> "@af.org"
+      long_source = "  " <> String.duplicate("s", 300) <> "  "
+
+      assert {:ok, record} =
+               StudentExamRecords.create_student_exam_record(%{
+                 student_id: student.id,
+                 exam_id: jee.id,
+                 application_number: "APP102",
+                 history_actor_email: "  " <> long_email <> "  ",
+                 history_source: long_source
+               })
+
+      assert [entry] = StudentExamRecordHistory.list_for_record(record.id)
+      assert String.length(entry.actor_email) == 255
+      assert entry.actor_email == String.slice(long_email, 0, 255)
+      assert String.length(entry.source) == 255
+      assert entry.source == String.duplicate("s", 255)
+
+      # Blank whitespace-only metadata normalizes to nil.
+      assert {:ok, _} =
+               StudentExamRecords.update_student_exam_record(record, %{
+                 exam_year: 2027,
+                 history_actor_email: "   ",
+                 history_source: "  "
+               })
+
+      assert [_, updated_entry] = StudentExamRecordHistory.list_for_record(record.id)
+      assert updated_entry.actor_email == nil
+      assert updated_entry.source == nil
+    end
+
     test "logs only changed fields on update and writes no row for a no-op update", %{
       student: student,
       jee: jee

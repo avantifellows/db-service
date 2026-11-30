@@ -349,6 +349,74 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
       assert active_ids(year_2027) == [fresh_doc.id]
     end
 
+    test "upsert creates a new record instead of overwriting when the locked row's application_number changed",
+         %{student: student, jee: jee} do
+      original_number = jee.application_number
+      stale_lookup = jee
+
+      {:ok, renamed} =
+        StudentExamRecords.update_student_exam_record(jee, %{application_number: "RENAMED-999"})
+
+      {:ok, renamed_doc} =
+        LmsStudentDocuments.create_lms_student_document(ack_attrs(student, renamed, 1))
+
+      assert {:ok, {:created, created}} =
+               StudentExamRecords.upsert_existing_student_exam_record(
+                 stale_lookup,
+                 %{
+                   student_id: student.id,
+                   exam_id: jee.exam_id,
+                   application_number: original_number,
+                   exam_year: 2027
+                 },
+                 source: "bl_jee_form",
+                 actor_email: "mentor@avantifellows.org"
+               )
+
+      assert created.id != jee.id
+      assert created.application_number == original_number
+      assert created.exam_year == 2027
+
+      # The concurrently renamed row and its acknowledgement are untouched.
+      assert Repo.get!(StudentExamRecord, jee.id).application_number == "RENAMED-999"
+      assert active_ids(renamed) == [renamed_doc.id]
+    end
+
+    test "upsert creates a new record when the locked row's student_id changed", %{
+      student: student
+    } do
+      {_user, other_student} = student_fixture(%{student_id: "upsert-moved-student"})
+      reg = registration(student, exam("CUET"), [1])
+      stale_lookup = reg
+
+      {:ok, _moved} =
+        StudentExamRecords.update_student_exam_record(reg, %{student_id: other_student.id})
+
+      assert {:ok, {:created, created}} =
+               StudentExamRecords.upsert_existing_student_exam_record(stale_lookup, %{
+                 student_id: student.id,
+                 exam_id: reg.exam_id,
+                 application_number: reg.application_number
+               })
+
+      assert created.id != reg.id
+      assert created.student_id == student.id
+      assert Repo.get!(StudentExamRecord, reg.id).student_id == other_student.id
+    end
+
+    test "upsert updates the locked row when its key still matches", %{student: student, jee: jee} do
+      assert {:ok, {:updated, updated}} =
+               StudentExamRecords.upsert_existing_student_exam_record(jee, %{
+                 student_id: student.id,
+                 exam_id: jee.exam_id,
+                 application_number: jee.application_number,
+                 exam_year: 2027
+               })
+
+      assert updated.id == jee.id
+      assert updated.exam_year == 2027
+    end
+
     test "moving it to another exam retires every acknowledgement", %{jee: jee} do
       {:ok, _} =
         StudentExamRecords.update_student_exam_record(jee, %{exam_id: exam("CUET").id})

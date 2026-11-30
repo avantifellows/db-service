@@ -123,6 +123,63 @@ defmodule Dbservice.StudentExamRecords do
     end)
   end
 
+  @doc """
+  Updates a `StudentExamRecord` found by the controller's create-upsert lookup,
+  re-verifying under the `FOR UPDATE` lock that the row still belongs to the
+  same student and still carries the looked-up application number (compared
+  after trimming and lowercasing).
+
+  If a concurrent PATCH moved or renamed that row (or deleted it) between the
+  lookup and the lock, leaves that row untouched and inserts a new record
+  instead, returning `{:ok, {:created, record}}`. Otherwise updates the locked
+  row and returns `{:ok, {:updated, record}}`.
+  """
+  def upsert_existing_student_exam_record(
+        %StudentExamRecord{} = existing,
+        attrs,
+        opts \\ []
+      ) do
+    history_opts = StudentExamRecordHistory.merge_opts(attrs, opts)
+
+    case update_if_upsert_key_matches(existing, attrs, history_opts) do
+      {:ok, updated} ->
+        {:ok, {:updated, updated}}
+
+      {:error, :upsert_key_mismatch} ->
+        create_after_upsert_mismatch(attrs, history_opts)
+
+      {:error, failed} ->
+        {:error, failed}
+    end
+  end
+
+  defp update_if_upsert_key_matches(existing, attrs, history_opts) do
+    Repo.transaction(fn ->
+      fresh = lock_record(existing.id)
+
+      if same_upsert_key?(fresh, existing) do
+        apply_locked_update(fresh, attrs, history_opts)
+      else
+        Repo.rollback(:upsert_key_mismatch)
+      end
+    end)
+  end
+
+  defp create_after_upsert_mismatch(attrs, history_opts) do
+    case create_student_exam_record(attrs, history_opts) do
+      {:ok, created} -> {:ok, {:created, created}}
+      {:error, failed} -> {:error, failed}
+    end
+  end
+
+  defp same_upsert_key?(%StudentExamRecord{} = fresh, %StudentExamRecord{} = existing) do
+    fresh.student_id == existing.student_id and
+      normalize_application_number(fresh.application_number) ==
+        normalize_application_number(existing.application_number)
+  end
+
+  defp same_upsert_key?(_, _), do: false
+
   defp apply_locked_update(fresh, attrs, history_opts) do
     changeset =
       fresh
