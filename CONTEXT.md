@@ -355,7 +355,8 @@ _Avoid_: Student Profile, Holistic questionnaire links
 - Session Note audits are content-free and append-only (trigger); an Insight
   Session with an audit row cannot be deleted, while a draft with none can. Draft
   saves write no audit row. Rolling back the AI Test Insights migration drops the
-  trigger, its function and all three tables.
+  trigger, its function, all three tables and the `am_items_id_student_unique`
+  index.
 
 ### Follow-up privacy erasure (LMS #412)
 
