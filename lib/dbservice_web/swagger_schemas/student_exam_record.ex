@@ -43,6 +43,16 @@ defmodule DbserviceWeb.SwaggerSchema.StudentExamRecord do
             exam_phone(:string, "Contact number the student registered for the exam with")
             exam_roll_no(:string, "Roll number issued for the exam")
             exam_year(:integer, "Year in which the exam took place")
+
+            history_source(
+              :string,
+              "Optional caller or screen name (e.g. exams_tab, bl_jee_form) recorded in student_exam_record_history; not stored on the record"
+            )
+
+            history_actor_email(
+              :string,
+              "Optional email of the user making the change, recorded in student_exam_record_history; not stored on the record"
+            )
           end
 
           example(%{

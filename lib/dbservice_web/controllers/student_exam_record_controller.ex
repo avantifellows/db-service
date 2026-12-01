@@ -1,12 +1,13 @@
 defmodule DbserviceWeb.StudentExamRecordController do
   use DbserviceWeb, :controller
 
-  alias Dbservice.Utils.Pagination
-
   import Ecto.Query
-  alias Dbservice.Repo
-  alias Dbservice.StudentExamRecords
+
   alias Dbservice.Exams.StudentExamRecord
+  alias Dbservice.Repo
+  alias Dbservice.StudentExamRecordHistory
+  alias Dbservice.StudentExamRecords
+  alias Dbservice.Utils.Pagination
 
   action_fallback(DbserviceWeb.FallbackController)
 
@@ -124,9 +125,14 @@ defmodule DbserviceWeb.StudentExamRecordController do
 
   def update(conn, params) do
     student_exam_record = StudentExamRecords.get_student_exam_record!(params["id"])
+    history_opts = StudentExamRecordHistory.extract_opts(params)
 
     with {:ok, %StudentExamRecord{} = student_exam_record} <-
-           StudentExamRecords.update_student_exam_record(student_exam_record, params) do
+           StudentExamRecords.update_student_exam_record(
+             student_exam_record,
+             params,
+             history_opts
+           ) do
       render(conn, :show, student_exam_record: student_exam_record)
     end
   end
@@ -136,23 +142,40 @@ defmodule DbserviceWeb.StudentExamRecordController do
 
     parameters do
       recordId(:path, :integer, "The id of the record", required: true)
+
+      history_source(
+        :query,
+        :string,
+        "Optional caller/screen name recorded in student_exam_record_history",
+        required: false
+      )
+
+      history_actor_email(
+        :query,
+        :string,
+        "Optional actor email recorded in student_exam_record_history",
+        required: false
+      )
     end
 
     response(204, "No Content")
   end
 
-  def delete(conn, %{"id" => id}) do
+  def delete(conn, %{"id" => id} = params) do
     student_exam_record = StudentExamRecords.get_student_exam_record!(id)
+    history_opts = StudentExamRecordHistory.extract_opts(params)
 
     with {:ok, %StudentExamRecord{}} <-
-           StudentExamRecords.delete_student_exam_record(student_exam_record) do
+           StudentExamRecords.delete_student_exam_record(student_exam_record, history_opts) do
       send_resp(conn, :no_content, "")
     end
   end
 
   defp create_new_student_exam_record(conn, params) do
+    history_opts = StudentExamRecordHistory.extract_opts(params)
+
     with {:ok, %StudentExamRecord{} = student_exam_record} <-
-           StudentExamRecords.create_student_exam_record(params) do
+           StudentExamRecords.create_student_exam_record(params, history_opts) do
       conn
       |> put_status(:created)
       |> put_resp_header(
@@ -164,11 +187,31 @@ defmodule DbserviceWeb.StudentExamRecordController do
   end
 
   defp update_existing_student_exam_record(conn, existing_student_exam_record, params) do
-    with {:ok, %StudentExamRecord{} = student_exam_record} <-
-           StudentExamRecords.update_student_exam_record(existing_student_exam_record, params) do
-      conn
-      |> put_status(:ok)
-      |> render(:show, student_exam_record: student_exam_record)
+    history_opts = StudentExamRecordHistory.extract_opts(params)
+
+    with {:ok, {outcome, %StudentExamRecord{} = student_exam_record}} <-
+           StudentExamRecords.upsert_existing_student_exam_record(
+             existing_student_exam_record,
+             params,
+             history_opts
+           ) do
+      render_upsert_outcome(conn, outcome, student_exam_record)
     end
+  end
+
+  defp render_upsert_outcome(conn, :updated, student_exam_record) do
+    conn
+    |> put_status(:ok)
+    |> render(:show, student_exam_record: student_exam_record)
+  end
+
+  defp render_upsert_outcome(conn, :created, student_exam_record) do
+    conn
+    |> put_status(:created)
+    |> put_resp_header(
+      "location",
+      ~p"/api/student-exam-record/#{student_exam_record}"
+    )
+    |> render(:show, student_exam_record: student_exam_record)
   end
 end
