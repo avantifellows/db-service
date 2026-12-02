@@ -488,7 +488,7 @@ yet". Deploy schema before LMS.
 
 last_updated: 2026-11-27
 
-`20261126120504_create_ai_test_insight_tables` owns `ai_test_insight_requests`,
+`20261202064306_create_ai_test_insight_tables` owns `ai_test_insight_requests`,
 `ai_test_insight_sessions` and `ai_test_insight_session_note_audits`, created in
 that order, then the audit trigger function and trigger, with no API, Ecto schema
 or context: db-service owns only the DDL. It also adds one unique index,
