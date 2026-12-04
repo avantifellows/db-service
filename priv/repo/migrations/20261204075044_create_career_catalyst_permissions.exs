@@ -14,10 +14,7 @@ defmodule Dbservice.Repo.Migrations.CreateCareerCatalystPermissions do
   # Single `role` column rather than a role x feature matrix (contrast
   # af_lms/lib/dbservice/permissions.ex): Career Catalyst has exactly two
   # dashboards and one of them (Survey Dashboard) has no edit feature at all, so
-  # access only ever splits "edit both", "view both", or "no access" today. A
-  # `mentor` role scoped to a person's own assigned students is intentionally not
-  # built yet — not at that scale. When it is, that's a new role value here plus a
-  # separate join table for the per-student scope, not more columns on this table.
+  # access only ever splits "edit both", "view both", or "no access".
   def change do
     create table(:career_catalyst_permissions) do
       add :email, :text, null: false
