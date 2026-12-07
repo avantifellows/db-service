@@ -168,6 +168,36 @@ defmodule Dbservice.DataImport.ImportWorkerTest do
                )
     end
 
+    test "alumni_addition import does not repeat notes when the same sheet is uploaded again" do
+      {user, student} = student_fixture()
+
+      alumni =
+        Dbservice.Repo.insert!(%Dbservice.Alumnis.Alumni{
+          student_id: student.id,
+          ug_status: "Completed"
+        })
+
+      csv = "user_id,ug_status,notes\n#{user.id},Completed,Called; no change\n"
+
+      for name <- ["alumni_repeat_1.csv", "alumni_repeat_2.csv"] do
+        filename = create_test_csv(name, csv)
+        on_exit(fn -> cleanup_test_csv(name) end)
+
+        import_record =
+          import_fixture(%{filename: filename, type: "alumni_addition", status: "pending"})
+
+        assert :ok = perform_job(ImportWorker, %{"id" => import_record.id})
+      end
+
+      assert [%{source: "initial"}, %{source: "bulk_upload", notes: "Called; no change"}] =
+               Dbservice.Repo.all(
+                 from(j in Dbservice.Alumnis.AlumniJourney,
+                   where: j.alumni_id == ^alumni.id,
+                   order_by: j.id
+                 )
+               )
+    end
+
     test "alumni_addition import fails a row whose student_id is not the user_id's student" do
       {user, _student} = student_fixture()
       {_other_user, other_student} = student_fixture()

@@ -253,8 +253,13 @@ defmodule Dbservice.Alumnis do
 
   # `"record_unchanged" => true` in meta writes the row even when no answer
   # changed: an import row that carries notes is a follow-up worth keeping.
+  # Unless the latest row already holds the same notes: a sheet uploaded again
+  # (say, after fixing the row an import stopped on) must not repeat them.
   defp append_if_changed(alumni, initial, meta, reported_on, previous, snapshot) do
-    if changed_fields(previous, snapshot) == [] and meta["record_unchanged"] != true do
+    unchanged? = changed_fields(previous, snapshot) == []
+
+    if unchanged? and
+         (meta["record_unchanged"] != true or latest_notes(alumni.id) == meta["notes"]) do
       {:ok, nil}
     else
       with {:ok, _initial} <- write_initial(alumni, initial, reported_on) do
@@ -323,6 +328,16 @@ defmodule Dbservice.Alumnis do
 
   # History is ordered by when it was recorded, not by reported_on, so a
   # back-dated call is compared against what was on file when it was logged.
+  defp latest_notes(alumni_id) do
+    from(j in AlumniJourney,
+      where: j.alumni_id == ^alumni_id,
+      order_by: [desc: j.id],
+      limit: 1,
+      select: j.notes
+    )
+    |> Repo.one()
+  end
+
   defp latest_journey(alumni_id) do
     from(j in AlumniJourney,
       where: j.alumni_id == ^alumni_id,
