@@ -35,6 +35,14 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
     resource
   end
 
+  # Creating a problem needs at least one language version (issue #679).
+  setup do
+    {:ok, _} = Dbservice.Languages.create_language(%{"name" => "Multi Topic", "code" => "rmt"})
+    :ok
+  end
+
+  defp lang_versions, do: [%{"lang_code" => "rmt", "meta_data" => %{"text" => "Q"}}]
+
   defp map_topics(resource, topics) do
     Enum.each(topics, fn topic ->
       {:ok, _} =
@@ -52,6 +60,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
         post(conn, ~p"/api/resource", %{
           "type" => "problem",
           "type_params" => %{},
+          "lang_versions" => lang_versions(),
           "topic_ids" => []
         })
 
@@ -68,6 +77,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
         post(conn, ~p"/api/resource", %{
           "type" => "problem",
           "type_params" => %{},
+          "lang_versions" => lang_versions(),
           "topic_ids" => [topic.id]
         })
 
@@ -85,6 +95,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
         post(conn, ~p"/api/resource", %{
           "type" => "problem",
           "type_params" => %{},
+          "lang_versions" => lang_versions(),
           "topic_ids" => [first.id, second.id]
         })
 
@@ -105,6 +116,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
         post(conn, ~p"/api/resource", %{
           "type" => "problem",
           "type_params" => %{},
+          "lang_versions" => lang_versions(),
           "chapter_id" => own_chapter.id,
           "topic_ids" => [own_topic.id, foreign_topic.id]
         })
@@ -121,6 +133,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
         post(conn, ~p"/api/resource", %{
           "type" => "problem",
           "type_params" => %{},
+          "lang_versions" => lang_versions(),
           "topic_id" => topic.id
         })
 
@@ -141,10 +154,11 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
           "problems" => [
             %{
               "type_params" => %{},
+              "lang_versions" => lang_versions(),
               "chapter_id" => own_chapter.id,
               "topic_ids" => [own_topic.id, foreign_topic.id]
             },
-            %{"type_params" => %{}, "topic_ids" => []}
+            %{"type_params" => %{}, "lang_versions" => lang_versions(), "topic_ids" => []}
           ]
         })
 
@@ -366,6 +380,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
         |> post(~p"/api/resource", %{
           "type" => "problem",
           "type_params" => %{},
+          "lang_versions" => lang_versions(),
           "topic_ids" => [first.id, second.id]
         })
         |> json_response(201)

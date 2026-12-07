@@ -67,10 +67,11 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
 
             lang_versions(
               Schema.array(:object),
-              "Problem content per language, each entry with a lang_code and meta_data — " <>
-                "inserts one problem_lang row per entry (problems only). Takes precedence over " <>
-                "the deprecated flat lang_code + meta_data pair, which is still accepted for " <>
-                "backward compatibility.",
+              "Problem content per language, each entry with a lang_code and meta_data " <>
+                "(problems only). Required with at least one entry when creating a problem. " <>
+                "On PATCH the problem's languages are synced to exactly this list; a PATCH " <>
+                "that sends a top-level meta_data without lang_versions is rejected with 422. " <>
+                "The old flat lang_code + meta_data pair is no longer accepted.",
               example: [
                 %{lang_code: "en", meta_data: %{text: "What is 2+2?"}},
                 %{lang_code: "hi", meta_data: %{text: "2+2 क्या है?"}}
@@ -326,8 +327,6 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
                 "chapter; on read it is the first entry of topic_ids. Use topic_ids instead."
             )
 
-            meta_data(:map, "Additional meta data for the session")
-
             inserted_at(
               :string,
               "Created timestamp of the problem. Read only: set by the server and ignored " <>
@@ -338,7 +337,8 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
             lang_versions(
               Schema.array(:object),
               "All language versions of the problem, each with a lang_code and meta_data. " <>
-                "Top-level meta_data is kept for backward compatibility and mirrors the requested language.",
+                "This is the only place problem content is returned; there is no top-level " <>
+                "meta_data or lang_code.",
               example: [
                 %{lang_code: "en", meta_data: %{text: "What is 2+2?"}},
                 %{lang_code: "hi", meta_data: %{text: "2+2 क्या है?"}}
@@ -404,7 +404,6 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
             tag_ids: [5, 7, 9],
             skill_ids: [1, 3, 7],
             teacher_id: 1,
-            meta_data: %{difficulty: "medium"},
             inserted_at: "2026-10-28T09:30:00",
             lang_versions: [
               %{lang_code: "en", meta_data: %{text: "What is 2+2?"}},
@@ -465,8 +464,6 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
               "Deprecated single-topic form, kept for the currently deployed CMS. Must belong " <>
                 "to the target chapter. Use topic_ids instead."
             )
-
-            lang_code(:string, "Language code (e.g. en) for problem language")
           end
 
           example(%{
@@ -474,8 +471,7 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
             curriculum_grades: [%{curriculum_id: 3, grade_id: 4}],
             subject_id: 4,
             topic_ids: [616, 712],
-            chapter_id: 220,
-            lang_code: "en"
+            chapter_id: 220
           })
         end,
       MoveResourcesResponse:
@@ -561,9 +557,13 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
               },
               %{
                 subtype: "comprehension",
-                lang_code: "en",
                 name: [%{lang_code: "en", resource: "Q2"}],
-                meta_data: %{text: "q2", answer: ["1"], options: ["o1", "o2"]}
+                lang_versions: [
+                  %{
+                    lang_code: "en",
+                    meta_data: %{text: "q2", answer: ["1"], options: ["o1", "o2"]}
+                  }
+                ]
               }
             ]
           })
@@ -598,7 +598,7 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
           example(%{
             paragraph: "Updated shared reading passage for the comprehension set.",
             problems: [
-              %{id: 5014, meta_data: %{text: "updated"}},
+              %{id: 5014, lang_versions: [%{lang_code: "en", meta_data: %{text: "updated"}}]},
               %{id: 5015, chapter_id: 100}
             ]
           })

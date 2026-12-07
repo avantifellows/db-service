@@ -93,5 +93,78 @@ defmodule DbserviceWeb.ResourcePatchLangVersionsTest do
 
       assert length(body["lang_versions"]) == 1
     end
+
+    test "response has no top-level meta_data or lang_code", %{conn: conn} do
+      language_fixture("pce", "PC EN")
+      problem = problem_fixture()
+      resource_curriculum_fixture(problem, curriculum_fixture())
+
+      body =
+        conn
+        |> patch(~p"/api/resource/#{problem.id}", %{
+          "lang_code" => "pce",
+          "lang_versions" => [%{"lang_code" => "pce", "meta_data" => %{"text" => "en"}}]
+        })
+        |> json_response(200)
+
+      refute Map.has_key?(body, "meta_data")
+      refute Map.has_key?(body, "lang_code")
+    end
+  end
+
+  describe "PATCH /api/resource/:id without lang_versions" do
+    test "rejects a flat lang_code + meta_data body with 422", %{conn: conn} do
+      language_fixture("pde", "PD EN")
+      problem = problem_fixture()
+      resource_curriculum_fixture(problem, curriculum_fixture())
+
+      conn =
+        patch(conn, ~p"/api/resource/#{problem.id}", %{
+          "lang_code" => "pde",
+          "meta_data" => %{"text" => "flat"}
+        })
+
+      assert %{"errors" => %{"message" => message}} = json_response(conn, 422)
+      assert message =~ "lang_versions is required"
+    end
+
+    test "a status-only update still works (CMS archive)", %{conn: conn} do
+      language_fixture("pee", "PE EN")
+      problem = problem_fixture()
+      resource_curriculum_fixture(problem, curriculum_fixture())
+
+      body =
+        conn
+        |> patch(~p"/api/resource/#{problem.id}", %{"is_active" => false, "lang_code" => "pee"})
+        |> json_response(200)
+
+      assert body["is_active"] == false
+    end
+  end
+
+  describe "PATCH /api/resources/problems/batch" do
+    test "fails a flat meta_data entry per index and updates the rest", %{conn: conn} do
+      language_fixture("pfe", "PF EN")
+      flat = problem_fixture()
+      ok = problem_fixture()
+
+      body =
+        conn
+        |> patch(~p"/api/resources/problems/batch", %{
+          "problems" => [
+            %{"id" => flat.id, "lang_code" => "pfe", "meta_data" => %{"text" => "flat"}},
+            %{
+              "id" => ok.id,
+              "lang_versions" => [%{"lang_code" => "pfe", "meta_data" => %{"text" => "new"}}]
+            }
+          ]
+        })
+        |> json_response(200)
+
+      assert [%{"id" => ok_id}] = body["updated"]
+      assert ok_id == ok.id
+      assert [%{"index" => 0, "error" => error}] = body["failed"]
+      assert error =~ "lang_versions is required"
+    end
   end
 end

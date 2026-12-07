@@ -124,10 +124,10 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
       body = json_response(conn, 200)
 
       assert body["id"] == problem.id
-      # No single language requested, so the flat fields are empty...
-      assert body["meta_data"] == nil
-      assert body["lang_code"] == nil
-      # ...and every language is carried in lang_versions.
+      # There are no single-language fields (issue #679)...
+      refute Map.has_key?(body, "meta_data")
+      refute Map.has_key?(body, "lang_code")
+      # ...every language is carried in lang_versions.
       assert body["lang_versions"] == [
                %{"lang_code" => "aae", "meta_data" => en_meta},
                %{"lang_code" => "aah", "meta_data" => hi_meta}
@@ -152,6 +152,15 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
                "id" => paragraph.id,
                "body" => "A gas that follows Boyle's law..."
              }
+    end
+
+    test "the old /:lang_code/:curriculum_id route is gone (issue #679)", %{conn: conn} do
+      curriculum = curriculum_fixture()
+      problem = problem_fixture()
+      resource_curriculum_fixture(problem, curriculum)
+
+      conn = get(conn, "/api/resource/problem/#{problem.id}/en/#{curriculum.id}")
+      assert conn.status == 404
     end
 
     test "404 when the curriculum is not linked to the problem", %{conn: conn} do
@@ -299,14 +308,17 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
              ]
     end
 
-    test "returns problems when curriculum_id is omitted (single language)", %{conn: conn} do
+    test "ignores a lang_code query param and returns every language", %{conn: conn} do
       en = language_fixture("cbe", "CB EN")
+      hi = language_fixture("cbh", "CB HI")
       curriculum = curriculum_fixture()
       problem = problem_fixture()
       resource_curriculum_fixture(problem, curriculum)
 
       en_meta = %{"text" => "single no curr"}
+      hi_meta = %{"text" => "single no curr HI"}
       problem_language_fixture(problem, en, en_meta)
+      problem_language_fixture(problem, hi, hi_meta)
 
       test = test_fixture([problem.id])
 
@@ -315,8 +327,14 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
 
       assert [entry] = body
       assert entry["id"] == problem.id
-      # Backward-compatible flat meta_data for the requested language.
-      assert entry["meta_data"] == en_meta
+      refute Map.has_key?(entry, "meta_data")
+      refute Map.has_key?(entry, "lang_id")
+
+      assert entry["lang_versions"] == [
+               %{"lang_code" => "cbe", "meta_data" => en_meta},
+               %{"lang_code" => "cbh", "meta_data" => hi_meta}
+             ]
+
       assert entry["curriculum_id"] == curriculum.id
       assert entry["difficulty_level"] == "medium"
     end
@@ -335,14 +353,14 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
       conn =
         get(
           conn,
-          ~p"/api/resource/test/#{test.id}/problems?lang_code=cce&curriculum_id=#{curriculum.id}"
+          ~p"/api/resource/test/#{test.id}/problems?curriculum_id=#{curriculum.id}"
         )
 
       body = json_response(conn, 200)
 
       assert [entry] = body
       assert entry["id"] == problem.id
-      assert entry["meta_data"] == en_meta
+      assert entry["lang_versions"] == [%{"lang_code" => "cce", "meta_data" => en_meta}]
       assert entry["curriculum_id"] == curriculum.id
     end
   end
@@ -375,7 +393,7 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
              ]
     end
 
-    test "still filters to a single language when lang_code is given", %{conn: conn} do
+    test "ignores a lang_code query param (issue #679)", %{conn: conn} do
       en = language_fixture("ade", "AD EN")
       hi = language_fixture("adh", "AD HI")
       curriculum = curriculum_fixture()
@@ -385,8 +403,9 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
       resource_topic_fixture(problem, topic)
 
       en_meta = %{"text" => "single EN"}
+      hi_meta = %{"text" => "single HI"}
       problem_language_fixture(problem, en, en_meta)
-      problem_language_fixture(problem, hi, %{"text" => "single HI"})
+      problem_language_fixture(problem, hi, hi_meta)
 
       conn =
         get(
@@ -396,8 +415,13 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
 
       body = json_response(conn, 200)
       assert [entry] = body
-      # Backward-compatible: flat meta_data is the requested language.
-      assert entry["meta_data"] == en_meta
+      refute Map.has_key?(entry, "meta_data")
+      refute Map.has_key?(entry, "lang_id")
+
+      assert entry["lang_versions"] == [
+               %{"lang_code" => "ade", "meta_data" => en_meta},
+               %{"lang_code" => "adh", "meta_data" => hi_meta}
+             ]
     end
 
     test "includes the paragraph for a comprehension problem (issue #664)", %{conn: conn} do
@@ -449,28 +473,6 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
                %{"lang_code" => "dch", "meta_data" => hi_meta}
              ]
     end
-
-    test "returns problems when curriculum_id is omitted (single language, issue #651)",
-         %{conn: conn} do
-      en = language_fixture("dde", "DD EN")
-      curriculum = curriculum_fixture()
-      topic = topic_fixture()
-      problem = problem_fixture()
-      resource_curriculum_fixture(problem, curriculum)
-      resource_topic_fixture(problem, topic)
-
-      en_meta = %{"text" => "single no curr topic"}
-      problem_language_fixture(problem, en, en_meta)
-
-      conn = get(conn, ~p"/api/problems?topic_id=#{topic.id}&lang_code=dde")
-      body = json_response(conn, 200)
-
-      assert [entry] = body
-      assert entry["id"] == problem.id
-      assert entry["meta_data"] == en_meta
-      assert entry["curriculum_id"] == curriculum.id
-      assert entry["difficulty_level"] == "medium"
-    end
   end
 
   describe "GET /api/problems/search (no lang_code)" do
@@ -501,6 +503,26 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
              ]
     end
 
+    test "ignores a lang_code query param (issue #679)", %{conn: conn} do
+      en = language_fixture("afe", "AF EN")
+      hi = language_fixture("afh", "AF HI")
+      problem = problem_fixture()
+      resource_curriculum_fixture(problem, curriculum_fixture())
+
+      # Only the Hindi text matches; lang_code=afe used to hide it.
+      problem_language_fixture(problem, en, %{"text" => "english"})
+      problem_language_fixture(problem, hi, %{"text" => "hindi zzlangtoken"})
+
+      conn = get(conn, ~p"/api/problems/search?search=zzlangtoken&lang_code=afe")
+      body = json_response(conn, 200)
+
+      assert [entry] = body
+      assert entry["id"] == problem.id
+      refute Map.has_key?(entry, "meta_data")
+      assert length(entry["lang_versions"]) == 2
+      assert get_resp_header(conn, "x-total-count") == ["1"]
+    end
+
     test "includes the paragraph for a comprehension problem (issue #664)", %{conn: conn} do
       en = language_fixture("bde", "BD EN")
       curriculum = curriculum_fixture()
@@ -527,7 +549,7 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
   # the browser, so every endpoint that serializes a problem has to carry it.
   # The CMS reads only the leading YYYY-MM-DD, hence the prefix assertion.
   describe "inserted_at (created date, issue #836)" do
-    test "GET /api/problems returns it with and without lang_code", %{conn: conn} do
+    test "GET /api/problems returns it", %{conn: conn} do
       en = language_fixture("cae", "CA EN")
       hi = language_fixture("cah", "CA HI")
       curriculum = curriculum_fixture()
@@ -545,16 +567,6 @@ defmodule DbserviceWeb.ProblemAllLanguagesTest do
         |> json_response(200)
 
       assert [entry] = all_langs
-      assert_created_date(entry, problem)
-
-      single_lang =
-        conn
-        |> get(
-          ~p"/api/problems?topic_id=#{topic.id}&curriculum_id=#{curriculum.id}&lang_code=cae"
-        )
-        |> json_response(200)
-
-      assert [entry] = single_lang
       assert_created_date(entry, problem)
     end
 

@@ -51,31 +51,9 @@ defmodule Dbservice.Resources do
   def get_resource!(id), do: Repo.get!(Resource, id)
 
   @doc """
-  Gets all problems for a specific test in a specific language.
-
-  ## Parameters
-    - test_id: ID of the test resource
-    - lang_code: Code of the language to fetch problems in (e.g., "en", "hi")
-    - curriculum_id: optional; deprecated. Each problem has exactly one
-      resource_curriculum row, so no curriculum filtering is needed. Accepted
-      for backward compatibility and ignored when nil (issue #651).
-
-  ## Returns
-    - List of problem resources with their metadata from problem_lang table and difficulty_level from resource_curriculum
-  """
-  def get_problems_by_test_and_language(test_id, lang_code, curriculum_id \\ nil) do
-    language = from(l in Language, where: l.code == ^lang_code, select: l) |> Repo.one()
-
-    case language do
-      nil -> {:error, :language_not_found}
-      %Language{id: lang_id} -> get_problems_for_test(test_id, lang_id, curriculum_id)
-    end
-  end
-
-  @doc """
-  All-languages counterpart of `get_problems_by_test_and_language/3`. Returns
-  every problem in the test once (no language filter); each problem's languages
-  are attached as `lang_versions` by the JSON layer.
+  Returns every problem in the test once, in the order the test lists them.
+  There is no language filter (issue #679); each problem's languages are
+  attached as `lang_versions` by the JSON layer.
 
   `curriculum_id` is optional and deprecated (see issue #651): each problem has
   exactly one resource_curriculum row, so it is only used to pick which
@@ -87,11 +65,11 @@ defmodule Dbservice.Resources do
     cond do
       is_nil(test_resource) -> {:error, :test_not_found}
       test_resource.type != "test" -> {:error, :resource_not_test_type}
-      true -> fetch_and_format_problems_all_langs(test_resource, curriculum_id)
+      true -> fetch_and_format_problems(test_resource, curriculum_id)
     end
   end
 
-  defp fetch_and_format_problems_all_langs(test_resource, curriculum_id) do
+  defp fetch_and_format_problems(test_resource, curriculum_id) do
     problem_ids = extract_problem_ids_from_test(test_resource.type_params)
 
     problems =
@@ -109,48 +87,6 @@ defmodule Dbservice.Resources do
         resource: resource,
         resource_curriculums: resource.resource_curriculum,
         problem_lang: %{},
-        requested_curriculum_id: curriculum_id
-      }
-    end)
-  end
-
-  defp get_problems_for_test(test_id, lang_id, curriculum_id) do
-    test_resource = Repo.get(Resource, test_id)
-
-    cond do
-      is_nil(test_resource) -> {:error, :test_not_found}
-      test_resource.type != "test" -> {:error, :resource_not_test_type}
-      true -> fetch_and_format_problems(test_resource, lang_id, curriculum_id)
-    end
-  end
-
-  defp fetch_and_format_problems(test_resource, lang_id, curriculum_id) do
-    problem_ids = extract_problem_ids_from_test(test_resource.type_params)
-
-    problem_lang_query =
-      from(pl in ProblemLanguage, where: pl.lang_id == ^lang_id, preload: :paragraph)
-
-    problems =
-      from(r in Resource,
-        where: r.id in ^problem_ids and r.type == "problem",
-        preload: [
-          :resource_curriculum,
-          :chapter,
-          problem_language: ^problem_lang_query
-        ]
-      )
-      |> Repo.all()
-      # SQL `IN` does not preserve list order, so re-sort the fetched problems to match the
-      # order the ids appear in the test's type_params (the order the test defines).
-      |> order_problems_by_ids(problem_ids)
-
-    Enum.map(problems, fn resource ->
-      problem_lang = Enum.find(resource.problem_language, &(&1.lang_id == lang_id))
-
-      %{
-        resource: resource,
-        resource_curriculums: resource.resource_curriculum,
-        problem_lang: problem_lang || %{},
         requested_curriculum_id: curriculum_id
       }
     end)
@@ -671,8 +607,32 @@ defmodule Dbservice.Resources do
   def update_resource_and_associations(resource, params) do
     # Validate move params before any updates: topic must be under chapter, chapter under curriculum/grade/subject
     with :ok <- validate_test_code_unused(resource, params),
+         :ok <- validate_problem_lang_params(resource, params),
          :ok <- validate_move_association_params(params) do
       do_update_resource_and_associations(resource, params)
+    end
+  end
+
+  @doc """
+  The error returned when a problem create, or a problem update that changes
+  its content, does not send `lang_versions`.
+  """
+  def lang_versions_required_message do
+    "lang_versions is required for problems: send a non-empty list of " <>
+      "{lang_code, meta_data}. The flat lang_code + meta_data format is no longer accepted."
+  end
+
+  # A problem's content can only be changed through lang_versions (issue #679).
+  # An update that sends a flat meta_data without lang_versions is rejected
+  # before anything is written, instead of being silently dropped. Updates
+  # that do not touch content (status, tags, moves) need no lang_versions; a
+  # stray lang_code on them is ignored.
+  defp validate_problem_lang_params(%Resource{} = resource, params) do
+    if (params["type"] || resource.type) == "problem" and Map.has_key?(params, "meta_data") and
+         not has_lang_versions?(params) do
+      {:error, lang_versions_required_message()}
+    else
+      :ok
     end
   end
 
@@ -1081,11 +1041,9 @@ defmodule Dbservice.Resources do
         params = pre_sync_shared_paragraph(resource, params)
         sync_problem_lang_versions(resource, params)
 
-      has_lang_code?(params) ->
-        params = pre_sync_shared_paragraph(resource, params)
-        update_problem_language_for_lang(resource, params)
-
-      has_problem_language_fields?(params) ->
+      # A comprehension paragraph body on its own: update the shared paragraph
+      # and point every language row at it.
+      Map.has_key?(params, "paragraph") ->
         params = pre_sync_shared_paragraph(resource, params)
         update_all_problem_languages(resource, params)
 
@@ -1094,11 +1052,9 @@ defmodule Dbservice.Resources do
     end
   end
 
-  # New multi-language path (issue #611): syncs problem_lang rows to exactly
-  # the languages present in lang_versions — upserts one row per entry and
-  # deletes rows whose language is absent from the request. Takes precedence
-  # over the flat lang_code/meta_data format, which remains as a backward
-  # compatibility fallback until the new frontend is deployed.
+  # Syncs problem_lang rows to exactly the languages present in lang_versions
+  # (issue #611): upserts one row per entry and deletes rows whose language is
+  # absent from the request. Any top-level lang_code/meta_data is ignored.
   defp sync_problem_lang_versions(resource, %{"lang_versions" => versions} = params) do
     existing = Repo.all(from(pl in ProblemLanguage, where: pl.res_id == ^resource.id))
     existing_by_lang_id = Map.new(existing, &{&1.lang_id, &1})
@@ -1128,8 +1084,7 @@ defmodule Dbservice.Resources do
   end
 
   # Upserts the problem_lang row for one lang_versions entry and returns its
-  # lang_id, or nil when the lang_code doesn't resolve to a language (skipped,
-  # matching the flat lang_code path which no-ops on unknown languages).
+  # lang_id, or nil when the lang_code doesn't resolve to a language (skipped).
   defp upsert_problem_lang_version(
          resource,
          base_params,
@@ -1222,28 +1177,6 @@ defmodule Dbservice.Resources do
 
       _ ->
         params
-    end
-  end
-
-  defp has_lang_code?(%{"lang_code" => code}) when is_binary(code) and code != "", do: true
-  defp has_lang_code?(_), do: false
-
-  defp has_problem_language_fields?(params) do
-    Map.has_key?(params, "meta_data") or Map.has_key?(params, "paragraph")
-  end
-
-  defp update_problem_language_for_lang(resource, params) do
-    lang = Dbservice.Languages.get_language_by_code(params["lang_code"])
-    lang_id = lang && lang.id
-
-    if lang_id do
-      pl =
-        Dbservice.ProblemLanguages.get_problem_language_by_problem_id_and_language_id(
-          resource.id,
-          lang_id
-        )
-
-      if pl, do: do_update_problem_language(resource, params, pl)
     end
   end
 
@@ -1483,77 +1416,34 @@ defmodule Dbservice.Resources do
   end
 
   @doc """
-  Searches for problems with optional filtering, sorting and pagination.
-  Searches in problem_lang table and includes resource + resource_curriculum details.
+  Searches problems by code or question/hint/solution text in any language,
+  with optional type/subtype/subject filters, sorting and pagination.
 
-  ## Examples
-
-      iex> search_problems(%{"search" => "che", "limit" => 10, "offset" => 0, "sort_by" => "subtype", "sort_order" => "asc"})
-      [%{resource: %Resource{}, problem_lang: %ProblemLanguage{}, resource_curriculums: [%ResourceCurriculum{}]}, ...]
-
-      iex> count_problems(%{"search" => "che"})
-      25
+  A problem can match in more than one language, so results are deduped to one
+  entry per problem (`problem_lang` is left empty; every language is attached
+  as `lang_versions` by the JSON layer). There is no language filter (issue
+  #679). Sorting supports `code`/`subtype`; anything else falls back to problem
+  order.
   """
   def search_problems(params \\ %{}) do
-    ProblemLanguage
-    |> from(as: :pl)
-    |> apply_problem_search_filters(params)
-    |> apply_problem_sorting(params)
-    |> apply_problem_pagination(params)
-    |> Repo.all()
-    |> Repo.preload(:paragraph)
-    |> Enum.map(fn problem_lang ->
-      resource = Repo.get!(Resource, problem_lang.res_id)
-
-      resource_curriculums =
-        Repo.all(
-          from(rc in Dbservice.Resources.ResourceCurriculum,
-            where: rc.resource_id == ^resource.id
-          )
-        )
-
-      %{
-        resource: resource,
-        problem_lang: problem_lang,
-        resource_curriculums: resource_curriculums
-      }
-    end)
-  end
-
-  def count_problems(params \\ %{}) do
-    ProblemLanguage
-    |> from(as: :pl)
-    |> apply_problem_search_filters(params)
-    |> select([pl], count(pl.id))
-    |> Repo.one()
-  end
-
-  @doc """
-  All-languages counterpart of `search_problems/1`. A problem can match the
-  search in more than one language, so results are deduped to one entry per
-  problem (`problem_lang` is left empty; every language is attached as
-  `lang_versions` by the JSON layer). Sorting supports `code`/`subtype`;
-  `text` is language-specific and falls back to problem order.
-  """
-  def search_problems_all_langs(params \\ %{}) do
     page =
       ProblemLanguage
       |> from(as: :pl)
       |> apply_problem_search_filters(params)
-      |> all_langs_resources_query(params)
+      |> distinct_problems_query(params)
       |> apply_problem_pagination(params)
       |> Repo.all()
 
     page
     |> Enum.map(& &1.res_id)
-    |> build_all_langs_results()
+    |> build_problem_search_results()
   end
 
   @doc """
-  Counts distinct problems matching the search filters, ignoring language (the
-  count for `search_problems_all_langs/1`).
+  Counts distinct problems matching the search filters (the count for
+  `search_problems/1`).
   """
-  def count_problems_all_langs(params \\ %{}) do
+  def count_problems(params \\ %{}) do
     ProblemLanguage
     |> from(as: :pl)
     |> apply_problem_search_filters(params)
@@ -1799,7 +1689,7 @@ defmodule Dbservice.Resources do
   # stable pagination. code/subtype are functionally dependent on res_id, so
   # selecting them alongside keeps DISTINCT one-row-per-problem while allowing
   # ORDER BY on those columns.
-  defp all_langs_resources_query(query, params) do
+  defp distinct_problems_query(query, params) do
     sort_order = get_sort_order(params["sort_order"])
 
     base =
@@ -1818,9 +1708,9 @@ defmodule Dbservice.Resources do
     end
   end
 
-  defp build_all_langs_results([]), do: []
+  defp build_problem_search_results([]), do: []
 
-  defp build_all_langs_results(ordered_ids) do
+  defp build_problem_search_results(ordered_ids) do
     resources_by_id =
       from(r in Resource, where: r.id in ^ordered_ids)
       |> Repo.all()
@@ -1878,15 +1768,6 @@ defmodule Dbservice.Resources do
     )
   end
 
-  defp apply_problem_search_filter({"lang_code", value}, query)
-       when not is_nil(value) and value != "" do
-    from(pl in query,
-      join: l in Language,
-      on: pl.lang_id == l.id,
-      where: l.code == ^value
-    )
-  end
-
   defp apply_problem_search_filter({"subject_id", value}, query)
        when not is_nil(value) and value != "" do
     from(q in query,
@@ -1908,38 +1789,6 @@ defmodule Dbservice.Resources do
 
   defp apply_problem_search_filter({_key, _value}, query) do
     query
-  end
-
-  defp apply_problem_sorting(query, params) do
-    sort_by = params["sort_by"]
-    sort_order = get_sort_order(params["sort_order"])
-
-    case sort_by do
-      "code" ->
-        from(pl in query,
-          join: r in Resource,
-          on: pl.res_id == r.id,
-          order_by: [{^sort_order, r.code}],
-          select: pl
-        )
-
-      "subtype" ->
-        from(pl in query,
-          join: r in Resource,
-          on: pl.res_id == r.id,
-          order_by: [{^sort_order, r.subtype}],
-          select: pl
-        )
-
-      "text" ->
-        from(pl in query,
-          order_by: [{^sort_order, fragment("?->>'text'", pl.meta_data)}]
-        )
-
-      _ ->
-        # Default sorting by id
-        from(pl in query, order_by: [asc: pl.id])
-    end
   end
 
   defp apply_problem_pagination(query, params) do

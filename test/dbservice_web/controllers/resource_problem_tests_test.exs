@@ -139,7 +139,7 @@ defmodule DbserviceWeb.ResourceProblemTestsTest do
                [%{"test_id" => nested_test.id, "test_code" => "PT-TEST-NEST"}]
     end
 
-    test "is present on the curriculum_id and lang_code variants too", %{conn: conn} do
+    test "is present on the curriculum_id variant too", %{conn: conn} do
       {:ok, language} = Languages.create_language(%{"name" => "PT EN", "code" => "pte"})
       curriculum = curriculum_fixture()
       problem = problem_fixture()
@@ -159,11 +159,7 @@ defmodule DbserviceWeb.ResourceProblemTestsTest do
       with_curriculum =
         get_problem(conn, ~p"/api/resource/problem/#{problem.id}/#{curriculum.id}")
 
-      with_lang =
-        get_problem(conn, ~p"/api/resource/problem/#{problem.id}/pte/#{curriculum.id}")
-
       assert with_curriculum["tests"] == expected
-      assert with_lang["tests"] == expected
     end
   end
 end
