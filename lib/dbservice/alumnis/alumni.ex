@@ -46,6 +46,8 @@ defmodule Dbservice.Alumnis.Alumni do
     field :skilling_programs, :string
 
     belongs_to :student, Dbservice.Users.Student
+    # Always the student's user: set by Dbservice.Alumnis from student_id, never cast.
+    belongs_to :user, Dbservice.Users.User
     belongs_to :college_ug, Dbservice.Colleges.College, foreign_key: :college_id_ug
     belongs_to :college_pg, Dbservice.Colleges.College, foreign_key: :college_id_pg
     belongs_to :branch_ug, Dbservice.Branches.Branch, foreign_key: :branch_id_ug
@@ -99,6 +101,7 @@ defmodule Dbservice.Alumnis.Alumni do
     |> cast(attrs, [:student_id | @answer_fields])
     |> validate_required([:student_id])
     |> unique_constraint(:student_id)
+    |> unique_constraint(:user_id)
     |> foreign_key_constraint(:college_id_ug)
     |> foreign_key_constraint(:college_id_pg)
     |> foreign_key_constraint(:branch_id_ug)

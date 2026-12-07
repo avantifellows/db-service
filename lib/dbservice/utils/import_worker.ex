@@ -1680,18 +1680,30 @@ defmodule Dbservice.DataImport.ImportWorker do
   defp to_ok({:ok, _}), do: :ok
   defp to_ok({:error, changeset}), do: {:error, ChangesetFormatter.format_errors(changeset)}
 
+  # A row names its student by user_id (looked up, student_id cross-checked) or,
+  # without one, by student_id, which also creates the student when it is new.
   defp process_alumni_record(record) do
-    student_identifier = Map.get(record, "student_id")
-
-    with {:ok, student_pk} <- get_or_create_student_pk(record, student_identifier) do
+    with {:ok, student_pk} <- alumni_student_pk(record) do
       create_or_update_alumni(student_pk, record)
     end
   end
 
-  defp get_or_create_student_pk(_record, student_identifier)
-       when is_nil(student_identifier) or student_identifier == "" do
-    {:error, "student_id is required for alumni addition"}
+  defp alumni_student_pk(record) do
+    cond do
+      not blank_cell?(record["user_id"]) ->
+        with {:ok, %Dbservice.Users.Student{id: student_pk}} <-
+               Users.get_student_for_import(record),
+             do: {:ok, student_pk}
+
+      not blank_cell?(record["student_id"]) ->
+        get_or_create_student_pk(record, record["student_id"])
+
+      true ->
+        {:error, "user_id or student_id is required for alumni addition"}
+    end
   end
+
+  defp blank_cell?(value), do: is_nil(value) or String.trim(to_string(value)) == ""
 
   defp get_or_create_student_pk(record, student_identifier) do
     case Users.get_student_by_student_id(student_identifier) do
@@ -1709,14 +1721,26 @@ defmodule Dbservice.DataImport.ImportWorker do
     end
   end
 
+  # A notes cell is kept on the journey row, even when the row changes no answer.
   defp create_or_update_alumni(student_pk, record) do
-    attrs = Map.put(record, "student_id", student_pk)
+    attrs = record |> Map.drop(["notes", "user_id"]) |> Map.put("student_id", student_pk)
+    notes = record["notes"]
 
-    journey = %{
-      "source" => "bulk_upload",
-      "actor_role" => "import",
-      "notes" => "alumni_addition import"
-    }
+    journey =
+      if blank_cell?(notes) do
+        %{
+          "source" => "bulk_upload",
+          "actor_role" => "import",
+          "notes" => "alumni_addition import"
+        }
+      else
+        %{
+          "source" => "bulk_upload",
+          "actor_role" => "import",
+          "notes" => String.trim(notes),
+          "record_unchanged" => true
+        }
+      end
 
     case Dbservice.Alumnis.get_alumni_by_student_id(student_pk) do
       nil ->

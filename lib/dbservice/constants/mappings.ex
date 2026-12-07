@@ -96,7 +96,9 @@ defmodule Dbservice.Constants.Mappings do
         "student_school_movement",
         "archive"
       ],
-      optional: [],
+      # alumni_addition may also create the student, so a row there needs a user_id
+      # or a student_id, not both.
+      optional: ["alumni_addition"],
       type: :integer
     },
     # Optional on the lookup imports, where it is only a cross-check against the
@@ -105,10 +107,10 @@ defmodule Dbservice.Constants.Mappings do
       db_field: "student_id",
       required: [
         "student",
-        "alumni_addition",
         "blended_learning_mentor_assignment"
       ],
       optional: [
+        "alumni_addition",
         "batch_movement",
         "student_update",
         "dropout",
@@ -1173,6 +1175,13 @@ defmodule Dbservice.Constants.Mappings do
     },
     "skilling_programs" => %{
       db_field: "skilling_programs",
+      required: [],
+      optional: ["alumni_addition"],
+      type: :string
+    },
+    # Goes on the row's alumni_journey entry, not on alumni.
+    "notes" => %{
+      db_field: "notes",
       required: [],
       optional: ["alumni_addition"],
       type: :string

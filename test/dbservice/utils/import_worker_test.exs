@@ -131,6 +131,63 @@ defmodule Dbservice.DataImport.ImportWorkerTest do
              ] = rows
     end
 
+    test "alumni_addition import finds the student by user_id and keeps the notes" do
+      {user, student} = student_fixture()
+
+      alumni =
+        Dbservice.Repo.insert!(%Dbservice.Alumnis.Alumni{
+          student_id: student.id,
+          ug_status: "Completed"
+        })
+
+      filename =
+        create_test_csv(
+          "alumni_notes_import.csv",
+          "user_id,student_id,ug_status,notes\n" <>
+            "#{user.id},#{student.student_id},Completed, Called; no change \n"
+        )
+
+      on_exit(fn -> cleanup_test_csv("alumni_notes_import.csv") end)
+
+      import_record =
+        import_fixture(%{filename: filename, type: "alumni_addition", status: "pending"})
+
+      assert :ok = perform_job(ImportWorker, %{"id" => import_record.id})
+
+      assert Dbservice.Alumnis.get_alumni(alumni.id).user_id == user.id
+
+      assert [
+               %{source: "initial"},
+               %{source: "bulk_upload", notes: "Called; no change", changed_fields: []}
+             ] =
+               Dbservice.Repo.all(
+                 from(j in Dbservice.Alumnis.AlumniJourney,
+                   where: j.alumni_id == ^alumni.id,
+                   order_by: j.id
+                 )
+               )
+    end
+
+    test "alumni_addition import fails a row whose student_id is not the user_id's student" do
+      {user, _student} = student_fixture()
+      {_other_user, other_student} = student_fixture()
+
+      filename =
+        create_test_csv(
+          "alumni_mismatch_import.csv",
+          "user_id,student_id,ug_status\n#{user.id},#{other_student.student_id},Completed\n"
+        )
+
+      on_exit(fn -> cleanup_test_csv("alumni_mismatch_import.csv") end)
+
+      import_record =
+        import_fixture(%{filename: filename, type: "alumni_addition", status: "pending"})
+
+      perform_job(ImportWorker, %{"id" => import_record.id})
+
+      assert Dbservice.Repo.aggregate(Dbservice.Alumnis.Alumni, :count) == 0
+    end
+
     test "preserves existing batch metadata during batch import", %{batch_id: batch_id} do
       batch = Dbservice.Batches.get_batch!(batch_id)
 
