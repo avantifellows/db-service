@@ -669,12 +669,22 @@ defmodule Dbservice.Resources do
   end
 
   def update_resource_and_associations(resource, params) do
+    params = drop_problem_topic_id(resource, params)
+
     # Validate move params before any updates: topic must be under chapter, chapter under curriculum/grade/subject
     with :ok <- validate_test_code_unused(resource, params),
          :ok <- validate_move_association_params(params) do
       do_update_resource_and_associations(resource, params)
     end
   end
+
+  # Problems take `topic_ids` only (issue #855): a singular `topic_id` sent with a
+  # problem is ignored like any unknown param, so it neither drives the move
+  # validation nor changes the problem's topics. Other resource types keep it.
+  defp drop_problem_topic_id(%Resource{type: "problem"}, params),
+    do: Map.delete(params, "topic_id")
+
+  defp drop_problem_topic_id(_resource, params), do: params
 
   # A test's code identifies it outside this system, so moving one onto a code
   # another resource already holds is rejected the same way creating a duplicate
@@ -983,10 +993,11 @@ defmodule Dbservice.Resources do
 
   # `topic_ids` is the full desired set of topics for the resource: topics missing
   # from the database are added, topics no longer listed are removed, and `[]`
-  # clears every mapping. The legacy singular `topic_id` describes the same set
-  # with at most one member. When neither key is sent the mappings are left alone,
-  # which is what lets a move to another chapter keep the problem's topics
-  # (issue #784).
+  # clears every mapping. The singular `topic_id`, which non-problem resources
+  # still send (problems never reach here with it, see drop_problem_topic_id/2),
+  # describes the same set with at most one member. When neither key is sent the
+  # mappings are left alone, which is what lets a move to another chapter keep
+  # the problem's topics (issue #784).
   defp update_resource_topic(resource, params) do
     cond do
       Map.has_key?(params, "topic_ids") ->

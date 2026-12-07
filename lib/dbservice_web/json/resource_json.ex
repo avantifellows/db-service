@@ -104,10 +104,6 @@ defmodule DbserviceWeb.ResourceJSON do
       learning_objective_ids: resource.learning_objective_ids,
       teacher_id: resource.teacher_id,
       topic_ids: topic_ids,
-      # Temporary backward compatibility for the currently deployed CMS, which
-      # still reads a single topic_id (issue #784). Drop once it sends and reads
-      # topic_ids only.
-      topic_id: List.first(topic_ids),
       chapter_id: chapter_id,
       cms_status_id: resource.cms_status_id,
       inserted_at: resource.inserted_at,
@@ -117,6 +113,14 @@ defmodule DbserviceWeb.ResourceJSON do
       difficulty_level: difficulty_level,
       is_active: resource.is_active
     }
+
+    # Non-problem resources (videos, documents, ...) carry a single topic and
+    # their consumers read it as `topic_id`. Problems expose `topic_ids` only
+    # (issue #855).
+    base_map =
+      if resource.type == "problem",
+        do: base_map,
+        else: Map.put(base_map, :topic_id, List.first(topic_ids))
 
     # Add curriculum data if it exists
     base_map =
@@ -230,8 +234,6 @@ defmodule DbserviceWeb.ResourceJSON do
       learning_objective_ids: resource.learning_objective_ids,
       teacher_id: resource.teacher_id,
       topic_ids: topic_ids,
-      # Temporary backward compatibility for the currently deployed CMS (#784).
-      topic_id: List.first(topic_ids),
       chapter_id: chapter_data.chapter_id,
       chapter_code: chapter_data.chapter_code,
       chapter_name: chapter_data.chapter_name,
