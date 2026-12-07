@@ -17,12 +17,14 @@ defmodule Dbservice.StaffPositionsSchemaTest do
       assert Map.keys(columns("centre_positions")) |> Enum.sort() == [
                "centre_id",
                "deleted_at",
+               "history",
                "hr_code",
                "id",
                "inserted_at",
                "notes",
                "role",
                "updated_at",
+               "updated_by",
                "user_id"
              ]
 

@@ -8,7 +8,7 @@ defmodule Dbservice.Repo.Migrations.AddHistoryToUserPermissionAndCentrePositions
   # UPDATE (`history = history || $n::jsonb`), so a change and its record can't drift.
   #
   # user_permission — who granted, edited or revoked LMS access. Entry:
-  #   {at, by, action, changes, reason?}; `changes` holds only the fields that changed,
+  #   {at, by, source, action, changes, reason?}; `changes` holds only the fields that changed,
   #   with their new values. Starts empty: there is no record of past grants to backfill.
   #
   # centre_positions — who sat in which seat, from when (payroll splits salary across
