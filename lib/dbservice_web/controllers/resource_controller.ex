@@ -862,16 +862,55 @@ defmodule DbserviceWeb.ResourceController do
 
   defp insert_resource_concepts(_, _), do: :ok
 
+  # Video, document, quiz and quiz_template resources are one row per link, so a
+  # POST for a link that already exists updates that row. The same link is often
+  # added under another curriculum/chapter/topic, so the incoming links are added
+  # alongside the existing ones, and the CMS's blank `code` must not wipe the
+  # generated one (issue #894).
   defp update_existing_resource(conn, existing_resource, params) do
-    merged_params = merge_tag_ids(existing_resource, params)
+    merged_params =
+      existing_resource
+      |> merge_tag_ids(params)
+      |> keep_existing_code(existing_resource)
 
-    with {:ok, %Resource{} = resource} <-
-           Resources.update_resource(existing_resource, merged_params) do
-      conn
-      |> put_status(:ok)
-      |> render(:show, resource: resource)
+    Repo.transaction(fn ->
+      with {:ok, %Resource{} = resource} <-
+             Resources.update_resource(existing_resource, merged_params),
+           resource = Resources.assign_code_after_insert(resource),
+           :ok <- Resources.add_missing_resource_links(resource, merged_params) do
+        resource
+      else
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+    |> case do
+      {:ok, resource} ->
+        conn
+        |> put_status(:ok)
+        |> render(:show, resource: resource)
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        {:error, changeset}
+
+      {:error, reason} when is_binary(reason) ->
+        {:error, reason}
+
+      {:error, reason} ->
+        {:error, inspect(reason)}
     end
   end
+
+  defp keep_existing_code(params, %Resource{code: code}) do
+    if blank_string?(code) or not blank_string?(params["code"]) do
+      params
+    else
+      Map.delete(params, "code")
+    end
+  end
+
+  defp blank_string?(nil), do: true
+  defp blank_string?(s) when is_binary(s), do: String.trim(s) == ""
+  defp blank_string?(_), do: false
 
   defp merge_tag_ids(existing_resource, params) do
     existing_tags = existing_resource.tag_ids || []
