@@ -50,15 +50,24 @@ defmodule Dbservice.CareerCatalystPermissionsSchemaTest do
            ).rows == [[[], true, nil]]
   end
 
-  test "a grant then a revoke each append one entry to history, in the same UPDATE that changes the row" do
+  test "every update stamps updated_at and appends a timestamped history entry" do
     assert {:ok, %{rows: [[id]]}} = insert_permission("grow@example.org", "viewer")
 
+    %{rows: [[inserted_updated_at]]} =
+      Repo.query!("SELECT updated_at FROM #{@table} WHERE id = $1", [id])
+
+    # clock_timestamp() here, not now(): this whole test runs inside one sandboxed transaction, and now() is
+    # fixed for a transaction's entire duration, so it can't prove an UPDATE actually set updated_at rather than
+    # leaving the insert's default in place. In the app, plain now() is correct (each request is its own
+    # transaction).
     assert {:ok, _} =
              Repo.query(
                """
                UPDATE #{@table}
-                  SET role = 'admin', updated_by = 'pritam@example.org',
-                      history = history || '[{"action":"grant","role":"admin","actor":"pritam@example.org"}]'::jsonb
+                  SET role = 'admin', updated_by = 'actor@example.org', updated_at = clock_timestamp(),
+                      history = history || jsonb_build_array(
+                        jsonb_build_object('at', now(), 'action', 'grant', 'role', 'admin', 'by', 'actor@example.org')
+                      )
                 WHERE id = $1
                """,
                [id]
@@ -68,15 +77,29 @@ defmodule Dbservice.CareerCatalystPermissionsSchemaTest do
              Repo.query(
                """
                UPDATE #{@table}
-                  SET revoked_at = now(), revoked_by = 'pritam@example.org', updated_by = 'pritam@example.org',
-                      history = history || '[{"action":"revoke","actor":"pritam@example.org"}]'::jsonb
+                  SET revoked_at = now(), revoked_by = 'actor@example.org', updated_by = 'actor@example.org',
+                      updated_at = clock_timestamp(),
+                      history = history || jsonb_build_array(
+                        jsonb_build_object('at', now(), 'action', 'revoke', 'by', 'actor@example.org')
+                      )
                 WHERE id = $1
                """,
                [id]
              )
 
-    assert Repo.query!("SELECT jsonb_array_length(history) FROM #{@table} WHERE id = $1", [id]).rows ==
-             [[2]]
+    assert %{rows: [[2, true, true, updated_at]]} =
+             Repo.query!(
+               """
+               SELECT jsonb_array_length(history),
+                      history -> 0 ->> 'at' IS NOT NULL,
+                      history -> 1 ->> 'at' IS NOT NULL,
+                      updated_at
+                 FROM #{@table} WHERE id = $1
+               """,
+               [id]
+             )
+
+    assert NaiveDateTime.compare(updated_at, inserted_updated_at) == :gt
   end
 
   test "accepts a null updated_by, rejects a mixed-case one" do
