@@ -388,9 +388,8 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
   end
 
   describe "a failing sync" do
-    # None of the callers of update_resource_and_associations/2 opens a
-    # transaction, so without one inside the sync the deletes would commit and
-    # the problem would come out of a failed update with fewer topics than it
+    # Without a transaction around the sync the deletes would commit and the
+    # problem would come out of a failed update with fewer topics than it
     # started with.
     test "rolls the deletes back when an insert fails" do
       chapter = chapter_fixture()

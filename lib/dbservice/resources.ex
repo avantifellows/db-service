@@ -699,25 +699,28 @@ defmodule Dbservice.Resources do
     Repo.exists?(from(r in Resource, where: r.code == ^code and r.id != ^resource_id))
   end
 
+  # The resource row and every association change commit together. Several
+  # association updates delete rows before recreating them (resource_curriculum,
+  # resource_chapter), so a failure part way through must roll back the deletes
+  # too, not leave the resource without its curriculum while reporting success
+  # (issue #715).
   defp do_update_resource_and_associations(resource, params) do
-    # Handle tags: resolve tag names to IDs if present
-    params =
-      if Map.has_key?(params, "tags") do
-        Map.put(params, "tag_ids", resolve_tag_ids(params["tags"]))
+    Repo.transaction(fn ->
+      # Handle tags: resolve tag names to IDs if present
+      params =
+        if Map.has_key?(params, "tags") do
+          Map.put(params, "tag_ids", resolve_tag_ids(params["tags"]))
+        else
+          params
+        end
+
+      with {:ok, resource} <- update_resource(resource, params),
+           :ok <- update_resource_associations(resource, params) do
+        resource
       else
-        params
+        {:error, reason} -> Repo.rollback(reason)
       end
-
-    result = update_resource(resource, params)
-
-    case result do
-      {:ok, resource} ->
-        update_resource_associations(resource, params)
-        {:ok, resource}
-
-      error ->
-        error
-    end
+    end)
   end
 
   # Validates that move params are consistent: topic belongs to chapter, chapter belongs to curriculum/grade/subject.
@@ -885,15 +888,21 @@ defmodule Dbservice.Resources do
     end
   end
 
+  # Returns :ok or the first {:error, reason}. Steps that can only fail by
+  # raising (topics, concepts, problem_lang) abort the surrounding transaction
+  # that way instead.
   defp update_resource_associations(resource, params) do
-    update_resource_curriculums(resource, params)
-    update_resource_curriculum_difficulty_level(resource, params)
-    update_resource_topic(resource, params)
-    update_resource_chapter(resource, params)
-    update_resource_concepts(resource, params)
+    with :ok <- update_resource_curriculums(resource, params),
+         :ok <- update_resource_curriculum_difficulty_level(resource, params),
+         :ok <- update_resource_topic(resource, params),
+         :ok <- update_resource_chapter(resource, params) do
+      update_resource_concepts(resource, params)
 
-    if resource.type == "problem" do
-      update_problem_language(resource, params)
+      if resource.type == "problem" do
+        update_problem_language(resource, params)
+      end
+
+      :ok
     end
   end
 
@@ -908,13 +917,17 @@ defmodule Dbservice.Resources do
 
       resource.id
       |> Dbservice.ResourceCurriculums.list_resource_curriculums_by_resource_id()
-      |> Enum.each(fn rc ->
-        if rc.difficulty_level != difficulty_level do
-          Dbservice.ResourceCurriculums.update_resource_curriculum(rc, %{
-            difficulty_level: difficulty_level
-          })
+      |> Enum.reject(&(&1.difficulty_level == difficulty_level))
+      |> Enum.reduce_while(:ok, fn rc, :ok ->
+        case Dbservice.ResourceCurriculums.update_resource_curriculum(rc, %{
+               difficulty_level: difficulty_level
+             }) do
+          {:ok, _} -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, reason}}
         end
       end)
+    else
+      :ok
     end
   end
 
@@ -942,17 +955,25 @@ defmodule Dbservice.Resources do
 
       if requested_set != current_set do
         replace_resource_curriculums(resource, params, curriculum_grades, current_rcs)
+      else
+        :ok
       end
+    else
+      :ok
     end
   end
 
+  # Deletes then recreates, so it must run inside the update transaction: an
+  # {:error, _} from the recreate is returned for the caller to roll back on.
   defp replace_resource_curriculums(resource, params, curriculum_grades, current_rcs) do
     params = ensure_difficulty_level_in_params(params, current_rcs)
 
     from(rc in Dbservice.Resources.ResourceCurriculum, where: rc.resource_id == ^resource.id)
     |> Repo.delete_all()
 
-    if not Enum.empty?(curriculum_grades) do
+    if Enum.empty?(curriculum_grades) do
+      :ok
+    else
       create_resource_curriculums_for_resource(resource, params)
     end
   end
@@ -1000,12 +1021,10 @@ defmodule Dbservice.Resources do
     end
   end
 
-  # The deletes and inserts run in one transaction. None of the three callers of
-  # update_resource_and_associations/2 opens one, so without it a failing insert
-  # (a topic_id that no longer exists, say) would leave the deletes committed and
-  # the problem short of its topics. create_resource_topic!/1 raises rather than
-  # returning an ignored {:error, changeset}, which aborts the transaction and
-  # leaves the existing mappings as they were.
+  # The deletes and inserts run in one transaction (nested inside the one
+  # update_resource_and_associations/2 opens). create_resource_topic!/1 raises
+  # rather than returning an {:error, changeset}, which aborts the transaction
+  # and leaves the existing mappings as they were.
   defp sync_resource_topics(resource, requested_topic_ids) do
     current_topic_ids =
       from(rt in ResourceTopic, where: rt.resource_id == ^resource.id, select: rt.topic_id)
@@ -1062,16 +1081,29 @@ defmodule Dbservice.Resources do
         if requested_chapter_id, do: MapSet.new([requested_chapter_id]), else: MapSet.new()
 
       if requested_set != current_chapter_ids do
-        from(rch in ResourceChapter, where: rch.resource_id == ^resource.id)
-        |> Repo.delete_all()
-
-        if requested_chapter_id do
-          Dbservice.ResourceChapters.create_resource_chapter(%{
-            "resource_id" => resource.id,
-            "chapter_id" => requested_chapter_id
-          })
-        end
+        replace_resource_chapter(resource, requested_chapter_id)
+      else
+        :ok
       end
+    else
+      :ok
+    end
+  end
+
+  defp replace_resource_chapter(resource, requested_chapter_id) do
+    from(rch in ResourceChapter, where: rch.resource_id == ^resource.id)
+    |> Repo.delete_all()
+
+    if requested_chapter_id do
+      case Dbservice.ResourceChapters.create_resource_chapter(%{
+             "resource_id" => resource.id,
+             "chapter_id" => requested_chapter_id
+           }) do
+        {:ok, _} -> :ok
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      :ok
     end
   end
 
