@@ -41,6 +41,52 @@ defmodule Dbservice.CareerCatalystPermissionsSchemaTest do
     end)
   end
 
+  test "defaults history to an empty array and stamps updated_at" do
+    assert {:ok, %{rows: [[id]]}} = insert_permission("hist@example.org", "viewer")
+
+    assert Repo.query!(
+             "SELECT history, updated_at IS NOT NULL, updated_by FROM #{@table} WHERE id = $1",
+             [id]
+           ).rows == [[[], true, nil]]
+  end
+
+  test "a grant then a revoke each append one entry to history, in the same UPDATE that changes the row" do
+    assert {:ok, %{rows: [[id]]}} = insert_permission("grow@example.org", "viewer")
+
+    assert {:ok, _} =
+             Repo.query(
+               """
+               UPDATE #{@table}
+                  SET role = 'admin', updated_by = 'pritam@example.org',
+                      history = history || '[{"action":"grant","role":"admin","actor":"pritam@example.org"}]'::jsonb
+                WHERE id = $1
+               """,
+               [id]
+             )
+
+    assert {:ok, _} =
+             Repo.query(
+               """
+               UPDATE #{@table}
+                  SET revoked_at = now(), revoked_by = 'pritam@example.org', updated_by = 'pritam@example.org',
+                      history = history || '[{"action":"revoke","actor":"pritam@example.org"}]'::jsonb
+                WHERE id = $1
+               """,
+               [id]
+             )
+
+    assert Repo.query!("SELECT jsonb_array_length(history) FROM #{@table} WHERE id = $1", [id]).rows ==
+             [[2]]
+  end
+
+  test "accepts a null updated_by, rejects a mixed-case one" do
+    assert {:ok, %{rows: [[id]]}} = insert_permission("updby@example.org", "viewer")
+
+    assert_check_violation(fn ->
+      Repo.query("UPDATE #{@table} SET updated_by = 'Admin@Example.org' WHERE id = $1", [id])
+    end)
+  end
+
   test "re-granting access after a revoke is an update, not a fresh insert" do
     assert {:ok, %{rows: [[id]]}} = insert_permission("revoked@example.org", "viewer")
 
