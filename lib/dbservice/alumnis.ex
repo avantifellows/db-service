@@ -66,11 +66,12 @@ defmodule Dbservice.Alumnis do
   Creates an alumni, and a journey row for the answers it starts with.
 
   `journey` describes who or what made the write (`source`, `actor_role`,
-  `notes`). No journey row is written when the alumni has no answers yet.
+  `notes`). No journey row is written when the alumni has no answers yet,
+  unless `journey` sets `"record_unchanged" => true`.
   """
   def create_alumni(attrs \\ %{}, journey \\ @api_create) do
     Repo.transaction(fn ->
-      with {:ok, alumni} <- %Alumni{} |> Alumni.changeset(attrs) |> Repo.insert(),
+      with {:ok, alumni} <- %Alumni{} |> alumni_changeset(attrs) |> Repo.insert(),
            {:ok, _journey} <-
              append_if_changed(
                alumni,
@@ -90,7 +91,8 @@ defmodule Dbservice.Alumnis do
   @doc """
   Updates an alumni, and records a journey row if any answer changed.
 
-  A save that changes nothing writes no row at all. When an answer does
+  A save that changes nothing writes no row at all, unless `journey` sets
+  `"record_unchanged" => true`. When an answer does
   change on an alumni with no history yet, an `initial` row holding its
   answers as they were is written first, so the starting copy is kept.
   """
@@ -98,7 +100,7 @@ defmodule Dbservice.Alumnis do
     Repo.transaction(fn ->
       with %Alumni{} = before <- lock_alumni(alumni_id),
            {previous, initial} = history_before(before),
-           {:ok, alumni} <- before |> Alumni.changeset(attrs) |> Repo.update(),
+           {:ok, alumni} <- before |> alumni_changeset(attrs) |> Repo.update(),
            snapshot = answers_snapshot(alumni),
            {:ok, _journey} <-
              append_if_changed(before, initial, journey, Date.utc_today(), previous, snapshot) do
@@ -185,6 +187,24 @@ defmodule Dbservice.Alumnis do
     end
   end
 
+  # user_id follows student_id: whenever the student is set or changed (or the
+  # row has no user_id yet), the alumni takes that student's user.
+  defp alumni_changeset(alumni, attrs) do
+    changeset = Alumni.changeset(alumni, attrs)
+    student_id = Ecto.Changeset.get_field(changeset, :student_id)
+
+    if student_id && (Ecto.Changeset.changed?(changeset, :student_id) || is_nil(alumni.user_id)) do
+      user_id =
+        Repo.one(
+          from(s in Dbservice.Users.Student, where: s.id == ^student_id, select: s.user_id)
+        )
+
+      Ecto.Changeset.put_change(changeset, :user_id, user_id)
+    else
+      changeset
+    end
+  end
+
   # Re-read under lock: the alumni may have been deleted since the caller loaded it.
   defp lock_alumni(alumni_id) do
     Repo.one(from(a in Alumni, where: a.id == ^alumni_id, lock: "FOR UPDATE"))
@@ -231,8 +251,15 @@ defmodule Dbservice.Alumnis do
     insert_system_journey(before.id, meta, on, snapshot, %{})
   end
 
+  # `"record_unchanged" => true` in meta writes the row even when no answer
+  # changed: an import row that carries notes is a follow-up worth keeping.
+  # Unless the latest row already holds the same notes: a sheet uploaded again
+  # (say, after fixing the row an import stopped on) must not repeat them.
   defp append_if_changed(alumni, initial, meta, reported_on, previous, snapshot) do
-    if changed_fields(previous, snapshot) == [] do
+    unchanged? = changed_fields(previous, snapshot) == []
+
+    if unchanged? and
+         (meta["record_unchanged"] != true or latest_notes(alumni.id) == meta["notes"]) do
       {:ok, nil}
     else
       with {:ok, _initial} <- write_initial(alumni, initial, reported_on) do
@@ -301,6 +328,16 @@ defmodule Dbservice.Alumnis do
 
   # History is ordered by when it was recorded, not by reported_on, so a
   # back-dated call is compared against what was on file when it was logged.
+  defp latest_notes(alumni_id) do
+    from(j in AlumniJourney,
+      where: j.alumni_id == ^alumni_id,
+      order_by: [desc: j.id],
+      limit: 1,
+      select: j.notes
+    )
+    |> Repo.one()
+  end
+
   defp latest_journey(alumni_id) do
     from(j in AlumniJourney,
       where: j.alumni_id == ^alumni_id,
