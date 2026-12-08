@@ -72,8 +72,8 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
              check: ~S"action ~ '^[a-z-]{1,20}(:[A-Za-z0-9 .-]{1,100})?$'"
            )
 
-    # Bookmarks ("stars"). Removing a bookmark deletes the row.
-    create table(:futures_student_star) do
+    # Bookmarks (the "Starred" button in Futures). Removing a bookmark deletes the row.
+    create table(:futures_student_bookmark) do
       add :user_id, references(:user, on_delete: :delete_all), null: false
       add :kind, :text, null: false
       add :ref_id, :text, null: false
@@ -85,17 +85,17 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
       timestamps(type: :utc_datetime_usec, default: fragment("now()"), null: false)
     end
 
-    create unique_index(:futures_student_star, [:user_id, :kind, :ref_id])
+    create unique_index(:futures_student_bookmark, [:user_id, :kind, :ref_id])
 
-    create constraint(:futures_student_star, :futures_student_star_kind_values,
+    create constraint(:futures_student_bookmark, :futures_student_bookmark_kind_values,
              check: "kind IN ('college', 'career', 'exam', 'scholarship')"
            )
 
-    create constraint(:futures_student_star, :futures_student_star_ref_id_format,
+    create constraint(:futures_student_bookmark, :futures_student_bookmark_ref_id_format,
              check: ~S"ref_id ~ '^[A-Za-z0-9][A-Za-z0-9:._\- ]{0,119}$'"
            )
 
-    create constraint(:futures_student_star, :futures_student_star_label_length,
+    create constraint(:futures_student_bookmark, :futures_student_bookmark_label_length,
              check: "char_length(coalesce(label, '')) <= 300"
            )
 
