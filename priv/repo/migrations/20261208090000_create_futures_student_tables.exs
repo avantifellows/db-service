@@ -21,42 +21,48 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
   # they are referred to by the ids Futures already uses (AISHE code, career and
   # exam slugs); the id format check below matches Futures' own.
   def change do
-    # Get started answers: one row per student. Values are Futures' option ids
-    # (student_class "10" | "11" | "12" | "drop" | "college" | "none", stream
-    # "pcm" | "pcb" | ..., exams = predictor keys such as "JoSAA"). Futures checks
-    # them against its option lists; they are not CHECKed here so a new option
-    # does not need a migration.
-    create table(:futures_student_answers) do
+    # What the student told Futures on "Get started": one row per student.
+    # Values are Futures' option ids, checked against its option lists in
+    # Futures, not CHECKed here, so a new option does not need a migration.
+    #   student_class  what the student picked: "10" | "11" | "12" | "drop" |
+    #                  "college" | "none". Not af-db's grade.
+    #   stream         "pcm" | "pcb" | "pcmb" | "commerce" | "arts" | "unsure"
+    #   state          starts as the student's user.state; the student can
+    #                  change it on Get started
+    #   target_exams   predictor keys such as "JoSAA", main one first
+    #   skipped        the student skipped the questions
+    create table(:futures_student_profiles) do
       add :user_id, references(:user, on_delete: :delete_all), null: false
       add :student_class, :text
       add :stream, :text
       add :state, :text
-      add :exams, {:array, :text}, null: false, default: []
+      add :target_exams, {:array, :text}, null: false, default: []
       add :skipped, :boolean, null: false, default: false
 
       timestamps(type: :utc_datetime_usec, default: fragment("now()"), null: false)
     end
 
-    create unique_index(:futures_student_answers, [:user_id])
+    create unique_index(:futures_student_profiles, [:user_id])
 
-    create constraint(:futures_student_answers, :futures_student_answers_lengths,
+    create constraint(:futures_student_profiles, :futures_student_profiles_lengths,
              check: """
              char_length(coalesce(student_class, '')) <= 20
              AND char_length(coalesce(stream, '')) <= 20
              AND char_length(coalesce(state, '')) <= 60
-             AND cardinality(exams) <= 8
+             AND cardinality(target_exams) <= 8
              """
            )
 
     # Things the student really did on the site, one row per student per
     # action: "predictor:JoSAA" (results shown), "mock:josaa" (a round run),
     # "career-quiz" (results reached), "career:<id>" / "exam:<id>" (page
-    # opened), "scholarship", "backup-finder", ... first_at is when it was first
-    # recorded; NULL for actions carried over from DynamoDB, which kept no dates.
+    # opened), "scholarship", "backup-finder", ... first_done_at is when it was
+    # first recorded; NULL for actions carried over from DynamoDB, which kept no
+    # dates.
     create table(:futures_student_activity) do
       add :user_id, references(:user, on_delete: :delete_all), null: false
       add :action, :text, null: false
-      add :first_at, :utc_datetime_usec
+      add :first_done_at, :utc_datetime_usec
 
       timestamps(
         type: :utc_datetime_usec,
@@ -73,10 +79,11 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
            )
 
     # Bookmarks (the "Starred" button in Futures). Removing a bookmark deletes the row.
-    create table(:futures_student_bookmark) do
+    # item_id is the college's / career's / exam's / scholarship's id in Futures.
+    create table(:futures_student_bookmarks) do
       add :user_id, references(:user, on_delete: :delete_all), null: false
-      add :kind, :text, null: false
-      add :ref_id, :text, null: false
+      add :item_type, :text, null: false
+      add :item_id, :text, null: false
       add :label, :text
       # a few known fields only: a college card's aishe_code, a scholarship's
       # deadline, a short meta line
@@ -85,17 +92,17 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
       timestamps(type: :utc_datetime_usec, default: fragment("now()"), null: false)
     end
 
-    create unique_index(:futures_student_bookmark, [:user_id, :kind, :ref_id])
+    create unique_index(:futures_student_bookmarks, [:user_id, :item_type, :item_id])
 
-    create constraint(:futures_student_bookmark, :futures_student_bookmark_kind_values,
-             check: "kind IN ('college', 'career', 'exam', 'scholarship')"
+    create constraint(:futures_student_bookmarks, :futures_student_bookmarks_item_type_values,
+             check: "item_type IN ('college', 'career', 'exam', 'scholarship')"
            )
 
-    create constraint(:futures_student_bookmark, :futures_student_bookmark_ref_id_format,
-             check: ~S"ref_id ~ '^[A-Za-z0-9][A-Za-z0-9:._\- ]{0,119}$'"
+    create constraint(:futures_student_bookmarks, :futures_student_bookmarks_item_id_format,
+             check: ~S"item_id ~ '^[A-Za-z0-9][A-Za-z0-9:._\- ]{0,119}$'"
            )
 
-    create constraint(:futures_student_bookmark, :futures_student_bookmark_label_length,
+    create constraint(:futures_student_bookmarks, :futures_student_bookmarks_label_length,
              check: "char_length(coalesce(label, '')) <= 300"
            )
 
@@ -103,7 +110,7 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
     # to 10, in order (position 0 is the main plan). plan_key is Futures' own id
     # for a plan, kept across saves so inserted_at stays the plan's first save.
     # career_is_any / branch = 'any': the student doesn't mind which.
-    create table(:futures_student_plan) do
+    create table(:futures_student_plans) do
       add :user_id, references(:user, on_delete: :delete_all), null: false
       add :position, :smallint, null: false
       add :plan_key, :text, null: false
@@ -119,26 +126,26 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
       timestamps(type: :utc_datetime_usec, default: fragment("now()"), null: false)
     end
 
-    create unique_index(:futures_student_plan, [:user_id, :plan_key])
+    create unique_index(:futures_student_plans, [:user_id, :plan_key])
 
     # DEFERRABLE so a reorder can rewrite positions inside one transaction.
     execute(
       """
-      ALTER TABLE futures_student_plan
-        ADD CONSTRAINT futures_student_plan_user_id_position_index
+      ALTER TABLE futures_student_plans
+        ADD CONSTRAINT futures_student_plans_user_id_position_unique
         UNIQUE (user_id, position) DEFERRABLE INITIALLY DEFERRED
       """,
       """
-      ALTER TABLE futures_student_plan
-        DROP CONSTRAINT futures_student_plan_user_id_position_index
+      ALTER TABLE futures_student_plans
+        DROP CONSTRAINT futures_student_plans_user_id_position_unique
       """
     )
 
-    create constraint(:futures_student_plan, :futures_student_plan_position_range,
+    create constraint(:futures_student_plans, :futures_student_plans_position_range,
              check: "position BETWEEN 0 AND 9"
            )
 
-    create constraint(:futures_student_plan, :futures_student_plan_ref_formats,
+    create constraint(:futures_student_plans, :futures_student_plans_ref_formats,
              check: ~S"""
              plan_key ~ '^[A-Za-z0-9][A-Za-z0-9:._\- ]{0,119}$'
              AND (career_id IS NULL OR career_id ~ '^[A-Za-z0-9][A-Za-z0-9:._\- ]{0,119}$')
@@ -148,7 +155,7 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
              """
            )
 
-    create constraint(:futures_student_plan, :futures_student_plan_label_lengths,
+    create constraint(:futures_student_plans, :futures_student_plans_label_lengths,
              check: """
              char_length(coalesce(career_label, '')) <= 300
              AND char_length(coalesce(exam_label, '')) <= 300
@@ -158,18 +165,18 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
            )
 
     # The latest career quiz result the student chose to save: the answers (so
-    # the results page can be rebuilt), the interest profile and the top careers
-    # ([{id, label}]). updated_at is when it was saved.
-    create table(:futures_student_quiz) do
+    # the results page can be rebuilt), the interest profile (RIASEC scores) and
+    # the top careers ([{id, label}]). updated_at is when it was saved.
+    create table(:futures_student_career_quiz_results) do
       add :user_id, references(:user, on_delete: :delete_all), null: false
       add :quiz_version, :text
       add :answers, :map, null: false
-      add :profile, :map, null: false
+      add :interest_profile, :map, null: false
       add :top_careers, :map, null: false
 
       timestamps(type: :utc_datetime_usec, default: fragment("now()"), null: false)
     end
 
-    create unique_index(:futures_student_quiz, [:user_id])
+    create unique_index(:futures_student_career_quiz_results, [:user_id])
   end
 end
