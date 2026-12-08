@@ -3,7 +3,7 @@ defmodule Dbservice.Repo.Migrations.AddHistoryToUserPermissionAndCentrePositions
 
   # Change history for LMS staff, written by af_lms (it writes both tables directly;
   # there is no context/schema for them here). Same shape Career Catalyst settled on
-  # (#898): an append-only jsonb `history` array on the row plus `updated_by`, rather
+  # (#900): an append-only jsonb `history` array on the row plus `updated_by`, rather
   # than a separate change table. Each af_lms write appends its entry in the same
   # UPDATE (`history = history || $n::jsonb`), so a change and its record can't drift.
   #
@@ -22,6 +22,11 @@ defmodule Dbservice.Repo.Migrations.AddHistoryToUserPermissionAndCentrePositions
   # null (the start date was never recorded) and reason "backfill", so every current
   # occupant has an open interval to close when they next move.
   def up do
+    # Both ALTERs take an ACCESS EXCLUSIVE lock. Bounded so that, if a long or
+    # idle transaction holds either table, the deploy fails fast instead of
+    # queueing every LMS read behind it.
+    execute("SET LOCAL lock_timeout = '5s'")
+
     alter table(:user_permission) do
       add :updated_by, :text
       add :history, :jsonb, null: false, default: fragment("'[]'::jsonb")
@@ -43,7 +48,7 @@ defmodule Dbservice.Repo.Migrations.AddHistoryToUserPermissionAndCentrePositions
     execute("""
     UPDATE centre_positions
     SET history = jsonb_build_array(jsonb_build_object(
-      'at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+      'at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
       'by', 'system',
       'source', 'backfill',
       'action', 'assigned',

@@ -92,6 +92,23 @@ defmodule Dbservice.StaffPositionsSchemaTest do
 
       assert {"user_id", "user", "id"} in foreign_keys("user_permission")
     end
+
+    test "user_permission and centre_positions carry an array-only change history" do
+      for table <- ["user_permission", "centre_positions"] do
+        refute columns(table)["history"].nullable?, "#{table}.history should be NOT NULL"
+        assert columns(table)["updated_by"].nullable?
+
+        assert {:ok, %{rows: [[true]]}} =
+                 Repo.query(
+                   """
+                   SELECT pg_get_constraintdef(c.oid) ILIKE '%jsonb_typeof(history)%array%'
+                   FROM pg_constraint c
+                   WHERE c.conname = $1
+                   """,
+                   ["#{table}_history_is_array"]
+                 )
+      end
+    end
   end
 
   defp assert_required_columns(table, names) do
