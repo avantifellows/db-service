@@ -183,6 +183,92 @@ defmodule DbserviceWeb.AlumniJourneyControllerTest do
     assert Repo.aggregate(AlumniJourney, :count) == 3
   end
 
+  test "a call can clear an answer on purpose and record the rest in the same row", %{
+    conn: conn,
+    alumni: alumni
+  } do
+    conn =
+      post(
+        conn,
+        ~p"/api/alumni/#{alumni.id}/journey",
+        follow_up(%{
+          "data" => %{"ug_status" => "Completed"},
+          "clear" => ["degree_ug"],
+          "notes" => "College ID not found"
+        })
+      )
+
+    body = json_response(conn, 201)
+    assert body["source"] == "call"
+    assert body["notes"] == "College ID not found"
+    assert body["data"]["degree_ug"] == nil
+    assert body["data"]["ug_status"] == "Completed"
+    assert "degree_ug" in body["changed_fields"]
+    assert "ug_status" in body["changed_fields"]
+
+    updated = Alumnis.get_alumni(alumni.id)
+    assert updated.degree_ug == nil
+    assert updated.ug_status == "Completed"
+    # The initial copy, then this call: one row for the whole save.
+    assert Enum.map(journey_rows(alumni), & &1.source) == ["initial", "call"]
+  end
+
+  test "clearing an answer that is already blank is fine", %{conn: conn, alumni: alumni} do
+    conn =
+      post(conn, ~p"/api/alumni/#{alumni.id}/journey", follow_up(%{"clear" => ["degree_pg"]}))
+
+    assert json_response(conn, 201)["data"]["degree_pg"] == nil
+  end
+
+  test "rejects a clear that is not a list of answer fields, or that the follow-up also sets", %{
+    conn: conn,
+    alumni: alumni
+  } do
+    for {clear, data, expected} <- [
+          {["student_id", "ug_stauts"], %{}, "not alumni answers: student_id, ug_stauts"},
+          {["degree_ug"], %{"degree_ug" => "B.Sc"}, "also sets: degree_ug"},
+          {["contact_status"], %{}, "can't include contact_status"},
+          {"degree_ug", %{}, "must be a list"},
+          {nil, %{}, "must be a list"},
+          {[1], %{}, "must be a list"}
+        ] do
+      conn =
+        post(
+          conn,
+          ~p"/api/alumni/#{alumni.id}/journey",
+          follow_up(%{"clear" => clear, "data" => data})
+        )
+
+      assert %{"errors" => %{"message" => detail}} = json_response(conn, 422)
+      assert detail =~ expected
+    end
+
+    # Without a top-level outcome too.
+    conn =
+      post(
+        conn,
+        ~p"/api/alumni/#{alumni.id}/journey",
+        follow_up(%{"clear" => ["contact_status"]}) |> Map.delete("contact_status")
+      )
+
+    assert json_response(conn, 422)["errors"]["message"] =~ "can't include contact_status"
+
+    assert Alumnis.get_alumni(alumni.id).degree_ug == "B.Tech"
+    assert Repo.aggregate(AlumniJourney, :count) == 0
+  end
+
+  test "a field listed twice in clear is cleared once", %{conn: conn, alumni: alumni} do
+    conn =
+      post(
+        conn,
+        ~p"/api/alumni/#{alumni.id}/journey",
+        follow_up(%{"clear" => ["degree_ug", "degree_ug"]})
+      )
+
+    assert json_response(conn, 201)["data"]["degree_ug"] == nil
+    assert Alumnis.get_alumni(alumni.id).degree_ug == nil
+  end
+
   test "a blank answer never erases a recorded one", %{conn: conn, alumni: alumni} do
     conn =
       post(
