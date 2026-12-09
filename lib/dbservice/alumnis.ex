@@ -168,7 +168,7 @@ defmodule Dbservice.Alumnis do
 
     with {:ok, answers} <- journey_answers(Map.get(attrs, "data", %{}), clear_blanks?),
          {:ok, answers} <- put_contact_status(answers, Map.get(attrs, "contact_status")),
-         {:ok, answers} <- put_clears(answers, Map.get(attrs, "clear")) do
+         {:ok, answers} <- put_clears(answers, Map.fetch(attrs, "clear")) do
       Repo.transaction(fn ->
         with %Alumni{} = before <- lock_alumni(alumni_id),
              %Ecto.Changeset{valid?: true} = changeset <- journey_changeset(attrs, alumni_id),
@@ -306,20 +306,24 @@ defmodule Dbservice.Alumnis do
 
   defp journey_answers(_data, _clear_blanks?), do: {:error, "data must be an object"}
 
-  # Answers erased on purpose (`clear`): known answer keys only, never one
-  # that the same follow-up also sets.
-  defp put_clears(answers, nil), do: {:ok, answers}
+  # Answers erased on purpose (`clear`): known answer keys only, never the
+  # contact status (every follow-up keeps an outcome), never one that the same
+  # follow-up also sets.
+  defp put_clears(answers, :error), do: {:ok, answers}
 
-  defp put_clears(answers, clear) when is_list(clear) do
+  defp put_clears(answers, {:ok, clear}) when is_list(clear) do
     cond do
       not Enum.all?(clear, &is_binary/1) ->
         {:error, "clear must be a list of alumni answer fields"}
 
-      (unknown = clear -- @answer_keys) != [] ->
+      "contact_status" in clear ->
+        {:error, "clear can't include contact_status"}
+
+      (unknown = Enum.uniq(clear) -- @answer_keys) != [] ->
         {:error,
          "clear has fields that are not alumni answers: #{Enum.join(Enum.sort(unknown), ", ")}"}
 
-      (both = Enum.filter(clear, &(not blank?(Map.get(answers, &1))))) != [] ->
+      (both = Enum.filter(Enum.uniq(clear), &(not blank?(Map.get(answers, &1))))) != [] ->
         {:error,
          "clear has fields that this follow-up also sets: #{Enum.join(Enum.sort(both), ", ")}"}
 

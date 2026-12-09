@@ -227,8 +227,9 @@ defmodule DbserviceWeb.AlumniJourneyControllerTest do
     for {clear, data, expected} <- [
           {["student_id", "ug_stauts"], %{}, "not alumni answers: student_id, ug_stauts"},
           {["degree_ug"], %{"degree_ug" => "B.Sc"}, "also sets: degree_ug"},
-          {["contact_status"], %{}, "also sets: contact_status"},
+          {["contact_status"], %{}, "can't include contact_status"},
           {"degree_ug", %{}, "must be a list"},
+          {nil, %{}, "must be a list"},
           {[1], %{}, "must be a list"}
         ] do
       conn =
@@ -242,8 +243,30 @@ defmodule DbserviceWeb.AlumniJourneyControllerTest do
       assert detail =~ expected
     end
 
+    # Without a top-level outcome too.
+    conn =
+      post(
+        conn,
+        ~p"/api/alumni/#{alumni.id}/journey",
+        follow_up(%{"clear" => ["contact_status"]}) |> Map.delete("contact_status")
+      )
+
+    assert json_response(conn, 422)["errors"]["message"] =~ "can't include contact_status"
+
     assert Alumnis.get_alumni(alumni.id).degree_ug == "B.Tech"
     assert Repo.aggregate(AlumniJourney, :count) == 0
+  end
+
+  test "a field listed twice in clear is cleared once", %{conn: conn, alumni: alumni} do
+    conn =
+      post(
+        conn,
+        ~p"/api/alumni/#{alumni.id}/journey",
+        follow_up(%{"clear" => ["degree_ug", "degree_ug"]})
+      )
+
+    assert json_response(conn, 201)["data"]["degree_ug"] == nil
+    assert Alumnis.get_alumni(alumni.id).degree_ug == nil
   end
 
   test "a blank answer never erases a recorded one", %{conn: conn, alumni: alumni} do
