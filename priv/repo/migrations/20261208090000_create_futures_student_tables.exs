@@ -12,7 +12,9 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
   # Futures signs in with its own Postgres role, granted SELECT/INSERT/UPDATE/
   # DELETE on these five tables (and USAGE on their id sequences) and nothing
   # else. The role and its password are created by hand on each database, not
-  # here, so no password is ever in this repo.
+  # here, so no password is ever in this repo. Its grants are in
+  # priv/repo/futures_app_grants.sql; run that again after a rollback and
+  # re-migrate, or a production-to-staging refresh, which both drop them.
   #
   # Every row belongs to one af-db user (the student's portal user id, which
   # Futures takes from its signed-in session, never from the request) and is
@@ -21,6 +23,13 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
   # they are referred to by the ids Futures already uses (AISHE code, career and
   # exam slugs); the id format check below matches Futures' own.
   def change do
+    # Each table's foreign key takes a SHARE ROW EXCLUSIVE lock on "user" until
+    # the migration's transaction ends. A bounded lock_timeout, set first, makes
+    # the migration give up (and the deploy retry) instead of waiting behind a
+    # long write on "user", such as an import, with every later write to
+    # "user" queued behind it. SET LOCAL is scoped to the migration transaction.
+    execute("SET LOCAL lock_timeout = '5s'", "SET LOCAL lock_timeout = '5s'")
+
     # What the student told Futures on "Get started": one row per student.
     # Values are Futures' option ids, checked against its option lists in
     # Futures, not CHECKed here, so a new option does not need a migration.
@@ -31,6 +40,11 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
     #                  change it on Get started
     #   target_exams   predictor keys such as "JoSAA", main one first
     #   skipped        the student skipped the questions
+    #   answered_at    the last time the student finished the questions ("See
+    #                  my plan"); NULL if they only skipped, and for rows
+    #                  carried over from DynamoDB, which did not record it
+    # A row exists only once the student has been through Get started (finished
+    # or skipped); recording an action does not create one.
     create table(:futures_student_profiles) do
       add :user_id, references(:user, on_delete: :delete_all), null: false
       add :student_class, :text
@@ -38,6 +52,7 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
       add :state, :text
       add :target_exams, {:array, :text}, null: false, default: []
       add :skipped, :boolean, null: false, default: false
+      add :answered_at, :utc_datetime_usec
 
       timestamps(type: :utc_datetime_usec, default: fragment("now()"), null: false)
     end
@@ -57,12 +72,14 @@ defmodule Dbservice.Repo.Migrations.CreateFuturesStudentTables do
     # action: "predictor:JoSAA" (results shown), "mock:josaa" (a round run),
     # "career-quiz" (results reached), "career:<id>" / "exam:<id>" (page
     # opened), "scholarship", "backup-finder", ... first_done_at is when it was
-    # first recorded; NULL for actions carried over from DynamoDB, which kept no
-    # dates.
+    # first recorded, last_done_at the latest time (once per page visit), so a
+    # repeat during a counsellor's visit shows. Both are NULL for actions
+    # carried over from DynamoDB, which kept no dates.
     create table(:futures_student_activity) do
       add :user_id, references(:user, on_delete: :delete_all), null: false
       add :action, :text, null: false
       add :first_done_at, :utc_datetime_usec
+      add :last_done_at, :utc_datetime_usec
 
       timestamps(
         type: :utc_datetime_usec,
