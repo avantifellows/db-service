@@ -374,7 +374,7 @@ restore erased text. Exercise rollback only on disposable databases.
 
 last_updated: 2026-12-07
 
-`20261207094940_allow_holistic_mentorship_phase_replacement` lets LMS replace a
+`20261209031325_allow_holistic_mentorship_phase_replacement` lets LMS replace a
 Grade's Active Phase with a new one and keep the old one as an Archived Phase.
 LMS owns the transactions; the database only refuses states that should never
 exist.
