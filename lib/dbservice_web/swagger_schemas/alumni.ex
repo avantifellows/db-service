@@ -13,6 +13,7 @@ defmodule DbserviceWeb.SwaggerSchema.Alumni do
           properties do
             id(:integer, "Alumni ID")
             student_id(:integer, "Student ID", required: true)
+            user_id(:integer, "The student's user ID. Read-only: set from student_id")
 
             which_competitive_exam_did_you_appear_for(:string, "Competitive exam appeared for")
             did_you_take_a_gap_year(:string, "Did you take a gap year")
