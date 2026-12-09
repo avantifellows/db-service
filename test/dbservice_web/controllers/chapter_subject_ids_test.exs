@@ -106,8 +106,10 @@ defmodule DbserviceWeb.ChapterSubjectIdsTest do
     assert curriculum_id == ctx.curriculum.id
   end
 
-  test "a chapter in two curricula appears once", %{conn: conn} = ctx do
-    shared = chapter(ctx.g11, ctx.physics, [ctx.curriculum, ctx.other_curriculum])
+  test "a chapter linked to the same curriculum twice appears once", %{conn: conn} = ctx do
+    # No unique index on (chapter_id, curriculum_id), so the pair can repeat;
+    # a plain join would return this chapter twice.
+    duplicated = chapter(ctx.g11, ctx.physics, [ctx.curriculum, ctx.curriculum])
 
     conn =
       get(
@@ -115,7 +117,7 @@ defmodule DbserviceWeb.ChapterSubjectIdsTest do
         "/api/chapter?curriculum_id=#{ctx.curriculum.id}&subject_ids=#{ctx.physics.id},#{ctx.chemistry.id}"
       )
 
-    assert ids(conn) == [shared.id]
+    assert ids(conn) == [duplicated.id]
   end
 
   test "sending both subject_id and subject_ids is a 400", %{conn: conn} = ctx do
