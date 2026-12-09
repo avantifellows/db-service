@@ -146,6 +146,10 @@ defmodule Dbservice.Alumnis do
   - A blank (`nil`, or a string of only whitespace) never erases a recorded
     answer; it is ignored. The exception is `source: "correction"`, where a
     blank clears the answer, so an earlier version can be restored exactly.
+  - `clear` lists answers to erase on purpose, with any source: a call can
+    remove a wrong answer and record the rest in the same row. Each must be an
+    alumni answer field, and none may also get a value in `data` (or be the
+    call outcome); otherwise the whole follow-up is rejected.
   - The top-level `contact_status` (the call's outcome) is also applied to
     `alumni.contact_status`; one that contradicts `data.contact_status` is rejected.
   - `reported_on` is when the call happened and may be back-dated; history is
@@ -163,7 +167,8 @@ defmodule Dbservice.Alumnis do
     clear_blanks? = Map.get(attrs, "source") == "correction"
 
     with {:ok, answers} <- journey_answers(Map.get(attrs, "data", %{}), clear_blanks?),
-         {:ok, answers} <- put_contact_status(answers, Map.get(attrs, "contact_status")) do
+         {:ok, answers} <- put_contact_status(answers, Map.get(attrs, "contact_status")),
+         {:ok, answers} <- put_clears(answers, Map.get(attrs, "clear")) do
       Repo.transaction(fn ->
         with %Alumni{} = before <- lock_alumni(alumni_id),
              %Ecto.Changeset{valid?: true} = changeset <- journey_changeset(attrs, alumni_id),
@@ -300,6 +305,30 @@ defmodule Dbservice.Alumnis do
   end
 
   defp journey_answers(_data, _clear_blanks?), do: {:error, "data must be an object"}
+
+  # Answers erased on purpose (`clear`): known answer keys only, never one
+  # that the same follow-up also sets.
+  defp put_clears(answers, nil), do: {:ok, answers}
+
+  defp put_clears(answers, clear) when is_list(clear) do
+    cond do
+      not Enum.all?(clear, &is_binary/1) ->
+        {:error, "clear must be a list of alumni answer fields"}
+
+      (unknown = clear -- @answer_keys) != [] ->
+        {:error,
+         "clear has fields that are not alumni answers: #{Enum.join(Enum.sort(unknown), ", ")}"}
+
+      (both = Enum.filter(clear, &(not blank?(Map.get(answers, &1))))) != [] ->
+        {:error,
+         "clear has fields that this follow-up also sets: #{Enum.join(Enum.sort(both), ", ")}"}
+
+      true ->
+        {:ok, Map.merge(answers, Map.new(clear, &{&1, nil}))}
+    end
+  end
+
+  defp put_clears(_answers, _clear), do: {:error, "clear must be a list of alumni answer fields"}
 
   defp blank?(nil), do: true
   defp blank?(value) when is_binary(value), do: String.trim(value) == ""
