@@ -20,6 +20,11 @@ defmodule DbserviceWeb.SwaggerSchema.AlumniJourney do
 
             contact_status(:string, "Outcome of the call")
             data(:object, "Alumni answers to record; only alumni answer fields are accepted")
+
+            clear(:array, "Alumni answer fields to erase on purpose (any source)",
+              items: %{type: :string}
+            )
+
             actor_email(:string, "Email of the person recording it", required: true)
             actor_role(:string, "LMS role of the person recording it")
             notes(:string, "Free-text notes")
