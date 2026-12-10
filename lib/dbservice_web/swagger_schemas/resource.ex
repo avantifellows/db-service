@@ -46,9 +46,10 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
 
             topic_id(
               :integer,
-              "Deprecated single-topic form, kept for the currently deployed CMS. On write " <>
-                "it sets the mapping to exactly this topic and must belong to the given " <>
-                "chapter; on read it is the first entry of topic_ids. Use topic_ids instead."
+              "Single topic of a non-problem resource (video, document, ...). On write it " <>
+                "sets the mapping to exactly this topic and must belong to the given chapter; " <>
+                "on read it is the first entry of topic_ids. Not used for problems: they " <>
+                "take and return topic_ids only, and a topic_id sent with a problem is ignored."
             )
 
             cms_status(:string, "Status name from cms_status table. Also accepts cms_status_id.")
@@ -319,13 +320,6 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
               example: [616, 712]
             )
 
-            topic_id(
-              :integer,
-              "Deprecated single-topic form, kept for the currently deployed CMS. On write " <>
-                "it sets the mapping to exactly this topic and must belong to the given " <>
-                "chapter; on read it is the first entry of topic_ids. Use topic_ids instead."
-            )
-
             meta_data(:map, "Additional meta data for the session")
 
             inserted_at(
@@ -462,8 +456,8 @@ defmodule DbserviceWeb.SwaggerSchema.Resource do
 
             topic_id(
               :integer,
-              "Deprecated single-topic form, kept for the currently deployed CMS. Must belong " <>
-                "to the target chapter. Use topic_ids instead."
+              "Single topic, for non-problem resources only. Must belong to the target " <>
+                "chapter. Ignored for problems, which take topic_ids."
             )
 
             lang_code(:string, "Language code (e.g. en) for problem language")

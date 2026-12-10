@@ -52,6 +52,10 @@ defmodule DbserviceWeb.ResourceJSONTest do
       # Old shape stays intact for the currently deployed frontend
       assert rendered.meta_data == en_meta
 
+      # Problems expose topic_ids only (issue #855)
+      assert rendered.topic_ids == []
+      refute Map.has_key?(rendered, :topic_id)
+
       # New shape carries every available language
       assert rendered.lang_versions == [
                %{lang_code: "zje", meta_data: en_meta},
@@ -86,6 +90,34 @@ defmodule DbserviceWeb.ResourceJSONTest do
       rendered = ResourceJSON.show(%{resource: resource})
 
       refute Map.has_key?(rendered, :lang_versions)
+    end
+
+    test "omits topic_id for a problem" do
+      rendered = ResourceJSON.show(%{resource: problem_fixture()})
+
+      assert rendered.topic_ids == []
+      refute Map.has_key?(rendered, :topic_id)
+    end
+
+    test "keeps topic_id for a non-problem resource" do
+      {:ok, chapter} = Dbservice.Chapters.create_chapter(%{"code" => "CH-JSON-855"})
+
+      {:ok, topic} =
+        Dbservice.Topics.create_topic(%{"code" => "TOP-JSON-855", "chapter_id" => chapter.id})
+
+      {:ok, resource} =
+        Resources.create_resource(%{"type" => "video", "type_params" => %{}})
+
+      {:ok, _} =
+        Dbservice.ResourceTopics.create_resource_topic(%{
+          resource_id: resource.id,
+          topic_id: topic.id
+        })
+
+      rendered = ResourceJSON.show(%{resource: resource})
+
+      assert rendered.topic_id == topic.id
+      assert rendered.topic_ids == [topic.id]
     end
   end
 
