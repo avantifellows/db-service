@@ -21,6 +21,12 @@ defmodule Dbservice.Repo.Migrations.CreateAiTestInsightTables do
   # local time. There is no `updated_at` trigger: writers set `updated_at`, and
   # every other time, in their own SQL with the same expression.
   def change do
+    # The foreign keys below briefly lock writes on `student` and `user`. Bounded
+    # so that, if a long transaction holds either table, the deploy fails fast
+    # instead of queueing every write behind it. SET LOCAL lasts for the migration
+    # transaction; the same line runs on rollback.
+    execute("SET LOCAL lock_timeout = '5s'", "SET LOCAL lock_timeout = '5s'")
+
     # Target of the Insight Request's (inference_item_id, student_id) foreign key.
     # The one change this migration makes to an AI Mentorship Guide table.
     create unique_index(:acad_mentorship_inference_items, [:id, :student_id],
