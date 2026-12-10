@@ -27,6 +27,7 @@ defmodule DbserviceWeb.ExamOccurrenceController do
     parameters do
       exam_id(:query, :integer, "The exam ID", required: false)
       year(:query, :integer, "The year", required: false)
+      exam_session(:query, :integer, "The session number", required: false)
     end
 
     response(200, "OK", Schema.ref(:ExamOccurrences))
@@ -102,6 +103,11 @@ defmodule DbserviceWeb.ExamOccurrenceController do
 
   swagger_path :update do
     put("/api/exam_occurrence/{id}")
+
+    description(
+      "Updates the fields sent; PATCH on the same path does the same. Send a date as null " <>
+        "to clear it."
+    )
 
     parameters do
       id(:path, :integer, "The ID of the exam occurrence", required: true)
