@@ -111,6 +111,9 @@ defmodule Dbservice.Exams.StudentExamRecord do
     ])
     |> validate_required([:student_id, :exam_id])
     |> validate_application_status()
+    # Stored trimmed, so the number matches af_lms's (trimmed, case-insensitive)
+    # comparison and a stray space never makes a second "different" number.
+    |> trim_to_nil(:application_number)
     |> trim_to_nil(:not_applied_reason)
     |> trim_to_nil(:exam_email)
     |> trim_to_nil(:exam_phone)
@@ -125,6 +128,7 @@ defmodule Dbservice.Exams.StudentExamRecord do
     |> validate_format(:exam_phone, ~r/\A\d+\z/, message: "must contain only digits")
     # The columns are varchar, which counts codepoints, so cap on codepoints -
     # otherwise a value in a non-Latin script passes here and fails on insert.
+    |> validate_length(:application_number, max: 255, count: :codepoints)
     |> validate_length(:exam_email, max: 255, count: :codepoints)
     |> validate_length(:exam_phone, max: 15, count: :codepoints)
     |> validate_length(:exam_roll_no, max: 50, count: :codepoints)
@@ -269,6 +273,11 @@ defmodule Dbservice.Exams.StudentExamRecord do
   # map says no more than no answer at all, so it is stored as NULL.
   defp normalize_session_not_applied(changeset) do
     case fetch_change(changeset, :session_not_applied) do
+      # The :map type casts a struct as readily as a map, but a struct is not
+      # an answer about sittings, and it cannot be enumerated.
+      {:ok, sessions} when is_struct(sessions) ->
+        add_error(changeset, :session_not_applied, "is invalid")
+
       {:ok, sessions} when is_map(sessions) ->
         case normalize_session_entries(sessions) do
           {:ok, normalized} -> put_change(changeset, :session_not_applied, normalized)

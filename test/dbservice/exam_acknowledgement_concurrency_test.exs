@@ -391,6 +391,128 @@ defmodule Dbservice.ExamAcknowledgementConcurrencyTest do
     end)
   end
 
+  test "a PATCH waits for the student's upsert lock before it locks the record" do
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      {user, student} =
+        student_fixture(%{student_id: "conc-lock-#{System.unique_integer([:positive])}"})
+
+      ex = create_exam("JEE Conc Lock")
+
+      {:ok, record} =
+        StudentExamRecords.create_student_exam_record(%{
+          student_id: student.id,
+          exam_id: ex.id,
+          application_number: "APP#{System.unique_integer([:positive])}"
+        })
+
+      parent = self()
+
+      try do
+        # Stands in for a POST that holds the lock mid-upsert.
+        holder =
+          Task.async(fn ->
+            Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+              Repo.transaction(fn ->
+                Repo.query!(
+                  "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                  ["student_exam_record_upsert", to_string(student.id)]
+                )
+
+                send(parent, :locked)
+                receive do: (:release -> :ok)
+              end)
+            end)
+          end)
+
+        assert_receive :locked, 5_000
+
+        patch =
+          Task.async(fn ->
+            Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+              StudentExamRecords.update_student_exam_record(record, %{sessions_applied: [1]})
+            end)
+          end)
+
+        assert Task.yield(patch, 500) == nil
+
+        # The record itself is not locked while the PATCH queues on the
+        # student, so the lock order is the upsert's: student, then record.
+        assert {:ok, _} =
+                 Repo.transaction(fn ->
+                   StudentExamRecord
+                   |> where([r], r.id == ^record.id)
+                   |> lock("FOR UPDATE NOWAIT")
+                   |> Repo.one!()
+                 end)
+
+        send(holder.pid, :release)
+        assert {:ok, :ok} = Task.await(holder)
+        assert {:ok, %StudentExamRecord{sessions_applied: [1]}} = Task.await(patch)
+      after
+        cleanup_unboxed_records(user.id, student.id, ex.id)
+      end
+    end)
+  end
+
+  test "racing a PATCH against a POST for the same record completes both without deadlock" do
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      for _ <- 1..10 do
+        {user, student} =
+          student_fixture(%{student_id: "conc-pp-#{System.unique_integer([:positive])}"})
+
+        ex = create_exam("JEE Conc PatchPost")
+        number = "APP#{System.unique_integer([:positive])}"
+
+        {:ok, record} =
+          StudentExamRecords.create_student_exam_record(%{
+            student_id: student.id,
+            exam_id: ex.id,
+            application_number: number,
+            sessions_applied: [1, 2]
+          })
+
+        try do
+          {:ok, _ack} =
+            LmsStudentDocuments.create_lms_student_document(ack_attrs(student, record, 2))
+
+          {patch_result, post_result} =
+            run_barrier_race(
+              fn ->
+                StudentExamRecords.update_student_exam_record(record, %{sessions_applied: [1]})
+              end,
+              fn ->
+                StudentExamRecords.upsert_student_exam_record(%{
+                  student_id: student.id,
+                  exam_id: ex.id,
+                  application_number: " #{String.downcase(number)} ",
+                  exam_roll_no: "ROLL-1"
+                })
+              end
+            )
+
+          assert {:ok, %StudentExamRecord{}} = patch_result
+          assert {:ok, {:updated, %StudentExamRecord{id: id}}} = post_result
+          assert id == record.id
+          assert count_records(student, ex) == 1
+
+          assert %StudentExamRecord{sessions_applied: [1], exam_roll_no: "ROLL-1"} =
+                   Repo.get!(StudentExamRecord, record.id)
+
+          assert [] =
+                   LmsStudentDocument
+                   |> where(
+                     [d],
+                     d.student_exam_record_id == ^record.id and d.exam_session == 2 and
+                       is_nil(d.deleted_at)
+                   )
+                   |> Repo.all()
+        after
+          cleanup_unboxed_records(user.id, student.id, ex.id)
+        end
+      end
+    end)
+  end
+
   test "racing an upload against marking not applied never leaves a live file on a not-applied record" do
     Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
       for _ <- 1..5 do

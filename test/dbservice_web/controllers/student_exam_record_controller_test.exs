@@ -86,6 +86,71 @@ defmodule DbserviceWeb.StudentExamRecordControllerTest do
     end
   end
 
+  describe "create matching an existing application number" do
+    test "matches it trimmed and case-insensitively, and stores it trimmed", %{
+      conn: conn,
+      student: student,
+      exam: exam
+    } do
+      created =
+        post(conn, ~p"/api/student-exam-record", %{
+          student_id: student.id,
+          exam_id: exam.id,
+          application_number: "CASE999"
+        })
+        |> json_response(201)
+
+      updated =
+        post(conn, ~p"/api/student-exam-record", %{
+          student_id: student.id,
+          exam_id: exam.id,
+          application_number: " case999 ",
+          exam_roll_no: "R1"
+        })
+        |> json_response(200)
+
+      assert updated["id"] == created["id"]
+      assert updated["application_number"] == "case999"
+      assert updated["exam_roll_no"] == "R1"
+
+      assert [_only] =
+               conn
+               |> get(~p"/api/student-exam-record?#{[student_id: student.id]}")
+               |> json_response(200)
+    end
+
+    test "updates the oldest when two records share the number", %{
+      conn: conn,
+      student: student,
+      exam: exam
+    } do
+      attrs = %{student_id: student.id, exam_id: exam.id, application_number: "DUP-1"}
+      {:ok, oldest} = Dbservice.StudentExamRecords.create_student_exam_record(attrs)
+      {:ok, _newer} = Dbservice.StudentExamRecords.create_student_exam_record(attrs)
+
+      updated =
+        post(conn, ~p"/api/student-exam-record", Map.put(attrs, :sessions_applied, [2]))
+        |> json_response(200)
+
+      assert updated["id"] == oldest.id
+      assert updated["sessions_applied"] == [2]
+    end
+
+    test "answers 422 for an application number longer than 255 characters", %{
+      conn: conn,
+      student: student,
+      exam: exam
+    } do
+      assert %{"errors" => %{"application_number" => ["should be at most 255 character(s)"]}} =
+               post(conn, ~p"/api/student-exam-record", %{
+                 student_id: student.id,
+                 exam_id: exam.id,
+                 application_number: String.duplicate("A", 256)
+               })
+               |> json_response(422)
+    end
+  end
+
   describe "history params and student_id protection" do
     test "threads history_source and history_actor_email on create, upsert, patch, and delete", %{
       conn: conn,
@@ -515,6 +580,131 @@ defmodule DbserviceWeb.StudentExamRecordControllerTest do
              } = claimed
 
       assert [_only] = list_records(conn, student_id: student.id)
+    end
+
+    test "an applied POST claiming a not-applied record drops the sittings it applies for", %{
+      conn: conn,
+      student: student,
+      exam: exam
+    } do
+      # NVS marked the student not applied for both JEE Mains sittings.
+      not_applied =
+        post(conn, ~p"/api/student-exam-record", %{
+          student_id: student.id,
+          exam_id: exam.id,
+          exam_year: 2027,
+          application_status: "not_applied",
+          session_not_applied: %{
+            "1" => %{"reason" => "Missed"},
+            "2" => %{"reason" => "Boards"}
+          }
+        })
+        |> json_response(201)
+
+      # The Blended Learning JEE form then records Session 1, saying nothing
+      # about the sittings not applied for.
+      claimed =
+        post(conn, ~p"/api/student-exam-record", %{
+          student_id: student.id,
+          exam_id: exam.id,
+          exam_year: 2027,
+          application_number: "BLJEE123",
+          sessions_applied: [1]
+        })
+        |> json_response(200)
+
+      assert claimed["id"] == not_applied["id"]
+
+      assert %{
+               "application_status" => "applied",
+               "application_number" => "BLJEE123",
+               "sessions_applied" => [1],
+               "session_not_applied" => %{"2" => %{"reason" => "Boards"}}
+             } = claimed
+
+      # Applying for the other sitting too leaves nothing not applied for.
+      assert %{"sessions_applied" => [1, 2], "session_not_applied" => nil} =
+               patch(conn, ~p"/api/student-exam-record/#{claimed["id"]}", %{
+                 sessions_applied: [1, 2],
+                 session_not_applied: nil
+               })
+               |> json_response(200)
+
+      assert [_only] = list_records(conn, student_id: student.id)
+    end
+
+    test "an applied POST claiming a not-applied record clears its only sitting", %{
+      conn: conn,
+      student: student,
+      exam: exam
+    } do
+      not_applied =
+        post(conn, ~p"/api/student-exam-record", %{
+          student_id: student.id,
+          exam_id: exam.id,
+          exam_year: 2027,
+          application_status: "not_applied",
+          session_not_applied: %{"1" => %{"reason" => "Missed"}}
+        })
+        |> json_response(201)
+
+      claimed =
+        post(conn, ~p"/api/student-exam-record", %{
+          student_id: student.id,
+          exam_id: exam.id,
+          exam_year: 2027,
+          application_number: "BLJEE123",
+          sessions_applied: [1]
+        })
+        |> json_response(200)
+
+      assert claimed["id"] == not_applied["id"]
+
+      assert %{
+               "application_status" => "applied",
+               "sessions_applied" => [1],
+               "session_not_applied" => nil
+             } = claimed
+    end
+
+    test "an applied POST that sends both sides of a sitting is still refused", %{
+      conn: conn,
+      student: student,
+      exam: exam
+    } do
+      not_applied =
+        post(conn, ~p"/api/student-exam-record", %{
+          student_id: student.id,
+          exam_id: exam.id,
+          exam_year: 2027,
+          application_status: "not_applied",
+          session_not_applied: %{"1" => %{"reason" => "Missed"}}
+        })
+        |> json_response(201)
+
+      msg = "must not include a session that is in sessions_applied (1)"
+
+      assert %{"errors" => %{"session_not_applied" => [^msg]}} =
+               post(conn, ~p"/api/student-exam-record", %{
+                 student_id: student.id,
+                 exam_id: exam.id,
+                 exam_year: 2027,
+                 application_number: "BLJEE123",
+                 sessions_applied: [1],
+                 session_not_applied: %{"1" => %{"reason" => "Missed"}}
+               })
+               |> json_response(422)
+
+      assert %{"errors" => %{"session_not_applied" => [^msg]}} =
+               patch(conn, ~p"/api/student-exam-record/#{not_applied["id"]}", %{
+                 application_status: "applied",
+                 application_number: "BLJEE123",
+                 sessions_applied: [1]
+               })
+               |> json_response(422)
+
+      assert [%{"application_status" => "not_applied"}] =
+               list_records(conn, student_id: student.id)
     end
 
     test "PATCH flips applied to not applied, clears the number and retires acknowledgements",

@@ -108,7 +108,9 @@ defmodule Dbservice.StudentExamRecords do
 
   Locks the registration row `FOR UPDATE` before building the changeset so a
   concurrent acknowledgement upload cannot be retired by a stale changeset or
-  land in a sitting that is being dropped.
+  land in a sitting that is being dropped. The student's upsert lock is taken
+  first, as `upsert_student_exam_record/2` takes it, so a PATCH and a POST for
+  one student queue in the same order and cannot deadlock.
 
   ## Examples
 
@@ -123,6 +125,8 @@ defmodule Dbservice.StudentExamRecords do
     history_opts = StudentExamRecordHistory.merge_opts(attrs, opts)
 
     Repo.transaction(fn ->
+      lock_student_for_upsert(student_exam_record.student_id)
+
       case lock_record(student_exam_record.id) do
         nil ->
           Repo.rollback(:not_found)
@@ -145,17 +149,20 @@ defmodule Dbservice.StudentExamRecords do
       with no year). That row is updated whatever its status, so marking an
       applied student "not applied" flips their row instead of adding a second.
     * "applied" (or no status, which is "applied") with an application number
-      means the student's row with that number, as it always has. Failing
-      that, it claims a "not_applied" row for the same exam and year, so a
-      student first recorded as not applied is not left with two rows. An
-      applied row with a different number is a different application and is
-      left alone.
+      means the student's row with that number, compared trimmed and
+      case-insensitively (the oldest, should there be several). Failing that,
+      it claims a "not_applied" row for the same exam and year, so a student
+      first recorded as not applied is not left with two rows. An applied row
+      with a different number is a different application and is left alone.
     * "applied" without an application number matches nothing and is refused
       by the changeset, as it always was.
 
   An update changes only the fields the request carries, as a PATCH does, with
-  one exception: a request that names no status is "applied", whatever the row
-  it lands on says.
+  two exceptions: a request that names no status is "applied", whatever the row
+  it lands on says; and an applied request that claims a "not_applied" row
+  without sending `session_not_applied` drops from the row's
+  `session_not_applied` the sittings it now applies for, rather than being
+  refused for contradicting an answer it never gave.
 
   The lookup and the write share one transaction. A per-student advisory lock
   serialises the lookups, so two saves for a student who has no row yet cannot
@@ -175,7 +182,11 @@ defmodule Dbservice.StudentExamRecords do
           {:created, insert_record(changeset, history_opts)}
 
         %StudentExamRecord{} = fresh ->
-          attrs = put_status_unless_sent(attrs, key.application_status)
+          attrs =
+            attrs
+            |> put_status_unless_sent(key.application_status)
+            |> release_claimed_sessions(fresh, key)
+
           {:updated, apply_locked_update(fresh, attrs, history_opts)}
       end
     end)
@@ -188,7 +199,14 @@ defmodule Dbservice.StudentExamRecords do
     probe = StudentExamRecord.changeset(%StudentExamRecord{}, attrs)
 
     Map.new(
-      [:student_id, :exam_id, :exam_year, :application_number, :application_status],
+      [
+        :student_id,
+        :exam_id,
+        :exam_year,
+        :application_number,
+        :application_status,
+        :sessions_applied
+      ],
       &{&1, Ecto.Changeset.get_field(probe, &1)}
     )
   end
@@ -220,14 +238,21 @@ defmodule Dbservice.StudentExamRecords do
     end
   end
 
+  # Numbers are compared as af_lms compares them - trimmed and
+  # case-insensitively - so " case999 " finds the row stored as "CASE999".
+  # Nothing in the database stops two rows sharing a number (PATCH never looks
+  # for one, and older rows predate the trimming), so every match is locked and
+  # the oldest is picked.
   defp lock_record_for_application_number(key) do
+    number = normalize_application_number(key.application_number)
+
     StudentExamRecord
-    |> where(
-      [r],
-      r.student_id == ^key.student_id and r.application_number == ^key.application_number
-    )
+    |> where([r], r.student_id == ^key.student_id)
+    |> where([r], fragment("lower(btrim(?)) = ?", r.application_number, ^number))
+    |> order_by([r], asc: r.id)
     |> lock("FOR UPDATE")
-    |> Repo.one()
+    |> Repo.all()
+    |> List.first()
   end
 
   defp lock_record_for_exam_year(%{exam_id: nil}, _scope), do: nil
@@ -264,16 +289,43 @@ defmodule Dbservice.StudentExamRecords do
   # "applied" - also when the row it lands on says "not_applied", where the
   # changeset alone would read a missing status as "leave it".
   defp put_status_unless_sent(attrs, status) do
-    cond do
-      Map.has_key?(attrs, :application_status) or Map.has_key?(attrs, "application_status") ->
-        attrs
+    if sent?(attrs, :application_status),
+      do: attrs,
+      else: put_attr(attrs, :application_status, status)
+  end
 
-      Enum.any?(Map.keys(attrs), &is_binary/1) ->
-        Map.put(attrs, "application_status", status)
+  # An applied save that claims a "not_applied" row says which sittings the
+  # student applied for. Whatever the row said about those sittings no longer
+  # holds, so it is dropped - unless the request also sends
+  # `session_not_applied`, in which case it has said what it means and a
+  # contradiction is still refused. What the row said about other sittings is
+  # kept.
+  defp release_claimed_sessions(attrs, fresh, key) do
+    not_applied = StudentExamRecord.not_applied()
 
-      true ->
-        Map.put(attrs, :application_status, status)
+    with true <- fresh.application_status == not_applied,
+         true <- key.application_status != not_applied,
+         false <- sent?(attrs, :session_not_applied),
+         %{} = stored <- fresh.session_not_applied,
+         [_ | _] = sessions <- key.sessions_applied,
+         remaining = Map.drop(stored, Enum.map(sessions, &Integer.to_string/1)),
+         true <- map_size(remaining) < map_size(stored) do
+      put_attr(attrs, :session_not_applied, if(remaining == %{}, do: nil, else: remaining))
+    else
+      _ -> attrs
     end
+  end
+
+  defp sent?(attrs, field) do
+    Map.has_key?(attrs, field) or Map.has_key?(attrs, Atom.to_string(field))
+  end
+
+  # Ecto refuses params that mix string and atom keys, so a field is added in
+  # the form the caller's keys already take.
+  defp put_attr(attrs, field, value) do
+    if Enum.any?(Map.keys(attrs), &is_binary/1),
+      do: Map.put(attrs, Atom.to_string(field), value),
+      else: Map.put(attrs, field, value)
   end
 
   defp apply_locked_update(fresh, attrs, history_opts) do

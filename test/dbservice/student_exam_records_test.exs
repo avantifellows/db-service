@@ -80,6 +80,29 @@ defmodule Dbservice.StudentExamRecordsTest do
       assert {"should be at most %{count} character(s)", _} = changeset.errors[:exam_roll_no]
     end
 
+    test "create_student_exam_record/1 trims the application number", %{attrs: attrs} do
+      assert {:ok, %StudentExamRecord{application_number: "APP 42"}} =
+               StudentExamRecords.create_student_exam_record(
+                 Map.put(attrs, :application_number, "  APP 42\t")
+               )
+    end
+
+    test "create_student_exam_record/1 rejects an application number longer than the column",
+         %{attrs: attrs} do
+      assert {:ok, %StudentExamRecord{}} =
+               StudentExamRecords.create_student_exam_record(
+                 Map.put(attrs, :application_number, String.duplicate("あ", 255))
+               )
+
+      assert {:error, changeset} =
+               StudentExamRecords.create_student_exam_record(
+                 Map.put(attrs, :application_number, String.duplicate("A", 256))
+               )
+
+      assert {"should be at most %{count} character(s)", _} =
+               changeset.errors[:application_number]
+    end
+
     test "create_student_exam_record/1 rejects an exam year outside the plausible range", %{
       attrs: attrs
     } do
@@ -701,6 +724,18 @@ defmodule Dbservice.StudentExamRecordsTest do
       end
     end
 
+    test "rejects a struct instead of raising on it", %{attrs: attrs} do
+      # The :map type casts a struct; an internal caller can hand one in.
+      for value <- [~D[2027-01-01], %URI{path: "2"}] do
+        assert {:error, changeset} =
+                 StudentExamRecords.create_student_exam_record(
+                   Map.put(attrs, :session_not_applied, value)
+                 )
+
+        assert {"is invalid", _} = changeset.errors[:session_not_applied]
+      end
+    end
+
     test "caps a session's reason at 1000 characters", %{attrs: attrs} do
       assert {:ok, %StudentExamRecord{}} =
                StudentExamRecords.create_student_exam_record(
@@ -1093,6 +1128,140 @@ defmodule Dbservice.StudentExamRecordsTest do
       end
 
       assert rows_for(attrs) == []
+    end
+
+    test "updates the oldest of several rows sharing an application number", %{attrs: attrs} do
+      # PATCH never looks for an existing number, and nothing in the database
+      # stops two rows sharing one.
+      {:ok, oldest} = StudentExamRecords.create_student_exam_record(attrs)
+      {:ok, newer} = StudentExamRecords.create_student_exam_record(attrs)
+      assert oldest.id < newer.id
+
+      assert {:ok, {:updated, %StudentExamRecord{id: id, sessions_applied: [1]}}} =
+               StudentExamRecords.upsert_student_exam_record(
+                 Map.put(attrs, :sessions_applied, [1])
+               )
+
+      assert id == oldest.id
+      assert Repo.get!(StudentExamRecord, newer.id).sessions_applied == nil
+      assert length(rows_for(attrs)) == 2
+    end
+
+    test "finds the row by its number trimmed and case-insensitively", %{attrs: attrs} do
+      {:ok, {:created, created}} =
+        StudentExamRecords.upsert_student_exam_record(%{attrs | application_number: "CASE999"})
+
+      assert {:ok, {:updated, updated}} =
+               StudentExamRecords.upsert_student_exam_record(%{
+                 attrs
+                 | application_number: " case999 "
+               })
+
+      assert updated.id == created.id
+      assert updated.application_number == "case999"
+      assert [_only] = rows_for(attrs)
+    end
+
+    test "finds a legacy row whose stored number still carries whitespace", %{attrs: attrs} do
+      {:ok, {:created, created}} = StudentExamRecords.upsert_student_exam_record(attrs)
+
+      Repo.update_all(where(StudentExamRecord, id: ^created.id),
+        set: [application_number: "  LEGACY77  "]
+      )
+
+      assert {:ok, {:updated, %StudentExamRecord{id: id, application_number: "legacy77"}}} =
+               StudentExamRecords.upsert_student_exam_record(%{
+                 attrs
+                 | application_number: "legacy77"
+               })
+
+      assert id == created.id
+      assert [_only] = rows_for(attrs)
+    end
+
+    test "an applied save claiming a not-applied row drops the sittings it applies for", %{
+      attrs: attrs
+    } do
+      {:ok, {:created, not_applied}} =
+        StudentExamRecords.upsert_student_exam_record(
+          not_applied_attrs(attrs, %{
+            exam_year: 2027,
+            session_not_applied: %{"1" => %{"reason" => "Missed"}, "2" => %{"reason" => "Boards"}}
+          })
+        )
+
+      assert {:ok, {:updated, claimed}} =
+               StudentExamRecords.upsert_student_exam_record(
+                 Map.merge(attrs, %{exam_year: 2027, sessions_applied: [1]})
+               )
+
+      assert claimed.id == not_applied.id
+      assert claimed.application_status == "applied"
+      assert claimed.sessions_applied == [1]
+      assert claimed.session_not_applied == %{"2" => %{"reason" => "Boards"}}
+      assert [_only] = rows_for(attrs)
+
+      assert [_created, %{action: "updated", changes: changes}] =
+               Dbservice.StudentExamRecordHistory.list_for_record(claimed.id)
+
+      assert changes["session_not_applied"] == [
+               %{"1" => %{"reason" => "Missed"}, "2" => %{"reason" => "Boards"}},
+               %{"2" => %{"reason" => "Boards"}}
+             ]
+    end
+
+    test "an applied save claiming a not-applied row clears the last sitting it held", %{
+      attrs: attrs
+    } do
+      # String keys, as a request has.
+      {:ok, {:created, not_applied}} =
+        StudentExamRecords.upsert_student_exam_record(
+          not_applied_attrs(attrs, %{session_not_applied: %{"1" => %{"reason" => "Missed"}}})
+        )
+
+      legacy = %{
+        "student_id" => attrs.student_id,
+        "exam_id" => attrs.exam_id,
+        "application_number" => attrs.application_number,
+        "sessions_applied" => [1]
+      }
+
+      assert {:ok, {:updated, claimed}} = StudentExamRecords.upsert_student_exam_record(legacy)
+
+      assert claimed.id == not_applied.id
+      assert claimed.application_status == "applied"
+      assert claimed.sessions_applied == [1]
+      assert claimed.session_not_applied == nil
+    end
+
+    test "a save that sends both sides still refuses a sitting on both", %{attrs: attrs} do
+      {:ok, {:created, not_applied}} =
+        StudentExamRecords.upsert_student_exam_record(
+          not_applied_attrs(attrs, %{session_not_applied: %{"1" => %{"reason" => "Missed"}}})
+        )
+
+      assert {:error, changeset} =
+               StudentExamRecords.upsert_student_exam_record(
+                 Map.merge(attrs, %{
+                   sessions_applied: [1],
+                   session_not_applied: %{"1" => %{"reason" => "Missed"}}
+                 })
+               )
+
+      assert {"must not include a session that is in sessions_applied (1)", _} =
+               changeset.errors[:session_not_applied]
+
+      # A PATCH says only what it changes, so it is held against the row.
+      assert {:error, changeset} =
+               StudentExamRecords.update_student_exam_record(not_applied, %{
+                 application_status: "applied",
+                 application_number: attrs.application_number,
+                 sessions_applied: [1]
+               })
+
+      assert changeset.errors[:session_not_applied]
+
+      assert [%StudentExamRecord{application_status: "not_applied"}] = rows_for(attrs)
     end
 
     test "refuses a not-applied save that carries a number, and changes nothing", %{attrs: attrs} do
