@@ -28,6 +28,12 @@ defmodule DbserviceWeb.StudentExamRecordController do
     parameters do
       params(:query, :integer, "The id of the student", required: false, name: "student_id")
       params(:query, :integer, "The id of the exam", required: false, name: "exam_id")
+      params(:query, :integer, "The exam year", required: false, name: "exam_year")
+
+      params(:query, :string, "Only records with this status: applied or not_applied",
+        required: false,
+        name: "application_status"
+      )
     end
 
     response(200, "OK", Schema.ref(:StudentExamRecords))
@@ -58,43 +64,33 @@ defmodule DbserviceWeb.StudentExamRecordController do
   swagger_path :create do
     post("/api/student-exam-record")
 
+    description(
+      "Creates a record, or updates the one the request already describes. A not_applied " <>
+        "request updates the student's record for that exam and exam_year. An applied " <>
+        "request (the default) updates the student's record with that application_number, " <>
+        "or else a not_applied record for that exam and exam_year. Otherwise a record is created."
+    )
+
     parameters do
       body(:body, Schema.ref(:StudentExamRecord), "Student Exam Record to create", required: true)
     end
 
     response(201, "Created", Schema.ref(:StudentExamRecord))
+    response(200, "Updated an existing record", Schema.ref(:StudentExamRecord))
+    response(422, "Unprocessable Entity")
   end
 
+  # Create doubles as an upsert: see
+  # `StudentExamRecords.upsert_student_exam_record/2` for which existing row a
+  # request lands on. A new row answers 201, an updated one 200.
   def create(conn, params) do
-    case existing_record(params) do
-      nil ->
-        create_new_student_exam_record(conn, params)
+    history_opts = StudentExamRecordHistory.extract_opts(params)
 
-      existing_student_exam_record ->
-        update_existing_student_exam_record(conn, existing_student_exam_record, params)
+    with {:ok, {outcome, %StudentExamRecord{} = student_exam_record}} <-
+           StudentExamRecords.upsert_student_exam_record(params, history_opts) do
+      render_upsert_outcome(conn, outcome, student_exam_record)
     end
   end
-
-  # Create doubles as an upsert on (student, application number), so without
-  # both there is nothing to look up. `Repo.get_by/2` raises on a nil
-  # comparison rather than returning nil, which would turn a missing required
-  # field into a 500 - so hand the params straight to the changeset, which
-  # answers 422 like any other invalid create.
-  defp existing_record(params) do
-    student_id = params["student_id"]
-    application_number = params["application_number"]
-
-    if present?(student_id) and present?(application_number) do
-      StudentExamRecords.get_student_exam_records_by_student_id_and_application_number(
-        student_id,
-        application_number
-      )
-    end
-  end
-
-  defp present?(nil), do: false
-  defp present?(value) when is_binary(value), do: String.trim(value) != ""
-  defp present?(_), do: true
 
   swagger_path :show do
     get("/api/student-exam-record/{recordId}")
@@ -115,12 +111,19 @@ defmodule DbserviceWeb.StudentExamRecordController do
   swagger_path :update do
     patch("/api/student-exam-record/{recordId}")
 
+    description(
+      "Updates the fields sent. Changing application_status to not_applied clears " <>
+        "application_number and sessions_applied and retires the record's exam " <>
+        "acknowledgements; changing it to applied requires an application_number."
+    )
+
     parameters do
       recordId(:path, :integer, "The id of the record", required: true)
       body(:body, Schema.ref(:StudentExamRecord), "Record to create", required: true)
     end
 
     response(200, "Updated", Schema.ref(:StudentExamRecord))
+    response(422, "Unprocessable Entity")
   end
 
   def update(conn, params) do
@@ -168,34 +171,6 @@ defmodule DbserviceWeb.StudentExamRecordController do
     with {:ok, %StudentExamRecord{}} <-
            StudentExamRecords.delete_student_exam_record(student_exam_record, history_opts) do
       send_resp(conn, :no_content, "")
-    end
-  end
-
-  defp create_new_student_exam_record(conn, params) do
-    history_opts = StudentExamRecordHistory.extract_opts(params)
-
-    with {:ok, %StudentExamRecord{} = student_exam_record} <-
-           StudentExamRecords.create_student_exam_record(params, history_opts) do
-      conn
-      |> put_status(:created)
-      |> put_resp_header(
-        "location",
-        ~p"/api/student-exam-record/#{student_exam_record}"
-      )
-      |> render(:show, student_exam_record: student_exam_record)
-    end
-  end
-
-  defp update_existing_student_exam_record(conn, existing_student_exam_record, params) do
-    history_opts = StudentExamRecordHistory.extract_opts(params)
-
-    with {:ok, {outcome, %StudentExamRecord{} = student_exam_record}} <-
-           StudentExamRecords.upsert_existing_student_exam_record(
-             existing_student_exam_record,
-             params,
-             history_opts
-           ) do
-      render_upsert_outcome(conn, outcome, student_exam_record)
     end
   end
 

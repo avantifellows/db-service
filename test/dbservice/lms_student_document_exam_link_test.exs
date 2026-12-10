@@ -122,6 +122,44 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
       assert {"belongs to another student", _} = changeset.errors[:student_exam_record_id]
     end
 
+    test "refuses a registration marked not applied", %{student: student} do
+      {:ok, not_applied} =
+        StudentExamRecords.create_student_exam_record(%{
+          student_id: student.id,
+          exam_id: exam("CUET").id,
+          application_status: "not_applied"
+        })
+
+      assert {:error, changeset} =
+               LmsStudentDocuments.create_lms_student_document(
+                 ack_attrs(student, not_applied, nil)
+               )
+
+      assert {"is marked not applied, so it cannot take an exam acknowledgement", _} =
+               changeset.errors[:student_exam_record_id]
+
+      assert active_ids(not_applied) == []
+    end
+
+    test "refuses a session that is recorded as not applied", %{student: student} do
+      {:ok, mixed} =
+        StudentExamRecords.create_student_exam_record(%{
+          student_id: student.id,
+          exam_id: exam("JEE Mains").id,
+          application_number: "APP#{System.unique_integer([:positive])}",
+          sessions_applied: [1],
+          session_not_applied: %{"2" => %{"reason" => "Fee not paid"}}
+        })
+
+      assert {:ok, _} =
+               LmsStudentDocuments.create_lms_student_document(ack_attrs(student, mixed, 1))
+
+      assert {:error, changeset} =
+               LmsStudentDocuments.create_lms_student_document(ack_attrs(student, mixed, 2))
+
+      assert changeset.errors[:exam_session]
+    end
+
     test "refuses a session the student did not apply for", %{student: student} do
       jee_s1 = registration(student, exam("JEE Mains"), [1])
 
@@ -349,10 +387,9 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
       assert active_ids(year_2027) == [fresh_doc.id]
     end
 
-    test "upsert creates a new record instead of overwriting when the locked row's application_number changed",
+    test "an upsert by the old application number leaves a renamed registration alone",
          %{student: student, jee: jee} do
       original_number = jee.application_number
-      stale_lookup = jee
 
       {:ok, renamed} =
         StudentExamRecords.update_student_exam_record(jee, %{application_number: "RENAMED-999"})
@@ -361,8 +398,7 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
         LmsStudentDocuments.create_lms_student_document(ack_attrs(student, renamed, 1))
 
       assert {:ok, {:created, created}} =
-               StudentExamRecords.upsert_existing_student_exam_record(
-                 stale_lookup,
+               StudentExamRecords.upsert_student_exam_record(
                  %{
                    student_id: student.id,
                    exam_id: jee.exam_id,
@@ -377,23 +413,22 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
       assert created.application_number == original_number
       assert created.exam_year == 2027
 
-      # The concurrently renamed row and its acknowledgement are untouched.
+      # The renamed row and its acknowledgement are untouched.
       assert Repo.get!(StudentExamRecord, jee.id).application_number == "RENAMED-999"
       assert active_ids(renamed) == [renamed_doc.id]
     end
 
-    test "upsert creates a new record when the locked row's student_id changed", %{
+    test "an upsert leaves alone a registration that moved to another student", %{
       student: student
     } do
       {_user, other_student} = student_fixture(%{student_id: "upsert-moved-student"})
       reg = registration(student, exam("CUET"), [1])
-      stale_lookup = reg
 
       {:ok, _moved} =
         StudentExamRecords.update_student_exam_record(reg, %{student_id: other_student.id})
 
       assert {:ok, {:created, created}} =
-               StudentExamRecords.upsert_existing_student_exam_record(stale_lookup, %{
+               StudentExamRecords.upsert_student_exam_record(%{
                  student_id: student.id,
                  exam_id: reg.exam_id,
                  application_number: reg.application_number
@@ -404,9 +439,10 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
       assert Repo.get!(StudentExamRecord, reg.id).student_id == other_student.id
     end
 
-    test "upsert updates the locked row when its key still matches", %{student: student, jee: jee} do
+    test "an upsert by the same application number updates the registration and keeps its acknowledgements",
+         %{student: student, jee: jee, s1: s1, s2: s2} do
       assert {:ok, {:updated, updated}} =
-               StudentExamRecords.upsert_existing_student_exam_record(jee, %{
+               StudentExamRecords.upsert_student_exam_record(%{
                  student_id: student.id,
                  exam_id: jee.exam_id,
                  application_number: jee.application_number,
@@ -415,6 +451,107 @@ defmodule Dbservice.LmsStudentDocumentExamLinkTest do
 
       assert updated.id == jee.id
       assert updated.exam_year == 2027
+      assert active_ids(jee) == Enum.sort([s1.id, s2.id])
+    end
+
+    test "marking it not applied retires every acknowledgement and says why", %{
+      jee: jee,
+      s1: s1,
+      s2: s2
+    } do
+      assert {:ok, %StudentExamRecord{application_status: "not_applied"} = updated} =
+               StudentExamRecords.update_student_exam_record(
+                 jee,
+                 %{application_status: "not_applied", not_applied_reason: "Withdrew"},
+                 source: "nvs_exam_data",
+                 actor_email: "principal@avantifellows.org"
+               )
+
+      assert updated.application_number == nil
+      assert updated.sessions_applied == nil
+      assert active_ids(jee) == []
+
+      for doc <- [s1, s2] do
+        stored = Repo.get!(LmsStudentDocument, doc.id)
+        # Soft-deleted, so the file stays recoverable, and still linked.
+        assert stored.deleted_at
+        assert stored.student_exam_record_id == jee.id
+      end
+
+      retired =
+        jee.id
+        |> Dbservice.StudentExamRecordHistory.list_for_record()
+        |> Enum.filter(&(&1.action == "document_retired"))
+
+      assert Enum.sort(Enum.map(retired, & &1.document_id)) == Enum.sort([s1.id, s2.id])
+
+      for entry <- retired do
+        assert entry.changes["reason"] == "marked_not_applied"
+        assert entry.source == "nvs_exam_data"
+        assert entry.actor_email == "principal@avantifellows.org"
+      end
+    end
+
+    test "a not-applied upsert retires the acknowledgements of the row it flips", %{
+      student: student,
+      jee: jee
+    } do
+      assert {:ok, {:updated, %StudentExamRecord{id: id, application_status: "not_applied"}}} =
+               StudentExamRecords.upsert_student_exam_record(%{
+                 student_id: student.id,
+                 exam_id: jee.exam_id,
+                 application_status: "not_applied"
+               })
+
+      assert id == jee.id
+      assert active_ids(jee) == []
+
+      reasons =
+        jee.id
+        |> Dbservice.StudentExamRecordHistory.list_for_record()
+        |> Enum.filter(&(&1.action == "document_retired"))
+        |> Enum.map(& &1.changes["reason"])
+
+      assert reasons == ["marked_not_applied", "marked_not_applied"]
+    end
+
+    test "a refused flip to not applied keeps the acknowledgements", %{jee: jee, s1: s1, s2: s2} do
+      # A number sent together with "not_applied" contradicts itself.
+      assert {:error, changeset} =
+               StudentExamRecords.update_student_exam_record(jee, %{
+                 application_status: "not_applied",
+                 application_number: jee.application_number
+               })
+
+      assert changeset.errors[:application_number]
+      assert Repo.get!(StudentExamRecord, jee.id).application_status == "applied"
+      assert active_ids(jee) == Enum.sort([s1.id, s2.id])
+    end
+
+    test "after a flip back to applied, an acknowledgement can be linked again", %{
+      student: student,
+      jee: jee
+    } do
+      {:ok, not_applied} =
+        StudentExamRecords.update_student_exam_record(jee, %{application_status: "not_applied"})
+
+      assert {:error, _} =
+               LmsStudentDocuments.create_lms_student_document(
+                 ack_attrs(student, not_applied, nil)
+               )
+
+      {:ok, applied} =
+        StudentExamRecords.update_student_exam_record(not_applied, %{
+          application_status: "applied",
+          application_number: "APP-BACK-1",
+          sessions_applied: [2]
+        })
+
+      assert {:ok, doc} =
+               LmsStudentDocuments.create_lms_student_document(ack_attrs(student, applied, 2))
+
+      # The acknowledgements retired by the flip stay retired.
+      assert active_ids(applied) == [doc.id]
     end
 
     test "moving it to another exam retires every acknowledgement", %{jee: jee} do

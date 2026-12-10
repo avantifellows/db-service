@@ -74,9 +74,159 @@ defmodule Dbservice.StudentExamRecordHistoryTest do
                "student_id" => [nil, student.id],
                "exam_id" => [nil, jee.id],
                "application_number" => [nil, "APP100"],
+               "application_status" => [nil, "applied"],
                "sessions_applied" => [nil, [1, 2]],
                "exam_year" => [nil, 2026]
              }
+    end
+
+    test "records the status, reason and per-session map of a not-applied row", %{
+      student: student,
+      jee: jee
+    } do
+      {:ok, record} =
+        StudentExamRecords.create_student_exam_record(
+          %{
+            student_id: student.id,
+            exam_id: jee.id,
+            exam_year: 2027,
+            application_status: "not_applied",
+            not_applied_reason: "Not interested",
+            session_not_applied: %{"1" => %{"reason" => "Fee not paid"}, "2" => %{}}
+          },
+          source: "nvs_exam_data",
+          actor_email: "principal@avantifellows.org"
+        )
+
+      assert [entry] = StudentExamRecordHistory.list_for_record(record.id)
+      assert entry.action == "created"
+      assert entry.source == "nvs_exam_data"
+      assert entry.actor_email == "principal@avantifellows.org"
+
+      # The map is stored as it is on the row; nothing is flattened or dropped.
+      assert entry.changes == %{
+               "student_id" => [nil, student.id],
+               "exam_id" => [nil, jee.id],
+               "exam_year" => [nil, 2027],
+               "application_status" => [nil, "not_applied"],
+               "not_applied_reason" => [nil, "Not interested"],
+               "session_not_applied" => [
+                 nil,
+                 %{"1" => %{"reason" => "Fee not paid"}, "2" => %{"reason" => nil}}
+               ]
+             }
+    end
+
+    test "logs a flip to not-applied and back, with everything it clears", %{
+      student: student,
+      jee: jee
+    } do
+      {:ok, record} =
+        StudentExamRecords.create_student_exam_record(%{
+          student_id: student.id,
+          exam_id: jee.id,
+          application_number: "APP150",
+          sessions_applied: [1]
+        })
+
+      {:ok, record} =
+        StudentExamRecords.update_student_exam_record(
+          record,
+          %{application_status: "not_applied", not_applied_reason: "Missed the deadline"},
+          source: "nvs_exam_data",
+          actor_email: "principal@avantifellows.org"
+        )
+
+      {:ok, record} =
+        StudentExamRecords.update_student_exam_record(record, %{
+          application_status: "applied",
+          application_number: "APP151",
+          sessions_applied: [1],
+          session_not_applied: %{"2" => %{"reason" => "Will not sit Session 2"}}
+        })
+
+      assert [_created, to_not_applied, to_applied] =
+               StudentExamRecordHistory.list_for_record(record.id)
+
+      assert to_not_applied.action == "updated"
+      assert to_not_applied.source == "nvs_exam_data"
+      assert to_not_applied.actor_email == "principal@avantifellows.org"
+
+      assert to_not_applied.changes == %{
+               "application_status" => ["applied", "not_applied"],
+               "application_number" => ["APP150", nil],
+               "sessions_applied" => [[1], nil],
+               "not_applied_reason" => [nil, "Missed the deadline"]
+             }
+
+      assert to_applied.changes == %{
+               "application_status" => ["not_applied", "applied"],
+               "application_number" => [nil, "APP151"],
+               "sessions_applied" => [nil, [1]],
+               "not_applied_reason" => ["Missed the deadline", nil],
+               "session_not_applied" => [nil, %{"2" => %{"reason" => "Will not sit Session 2"}}]
+             }
+    end
+
+    test "logs a per-session change as old and new maps, and nothing for a re-save", %{
+      student: student,
+      jee: jee
+    } do
+      {:ok, record} =
+        StudentExamRecords.create_student_exam_record(%{
+          student_id: student.id,
+          exam_id: jee.id,
+          application_number: "APP160",
+          sessions_applied: [1],
+          session_not_applied: %{"2" => %{"reason" => "Fee not paid"}}
+        })
+
+      # The same answer in a different spelling is not a change.
+      {:ok, record} =
+        StudentExamRecords.update_student_exam_record(record, %{
+          session_not_applied: %{"2" => %{"reason" => "  Fee not paid  "}}
+        })
+
+      assert [_created] = StudentExamRecordHistory.list_for_record(record.id)
+
+      {:ok, record} =
+        StudentExamRecords.update_student_exam_record(record, %{
+          session_not_applied: %{"2" => %{"reason" => nil}}
+        })
+
+      {:ok, record} =
+        StudentExamRecords.update_student_exam_record(record, %{session_not_applied: %{}})
+
+      assert [_created, reworded, cleared] = StudentExamRecordHistory.list_for_record(record.id)
+
+      assert reworded.changes == %{
+               "session_not_applied" => [
+                 %{"2" => %{"reason" => "Fee not paid"}},
+                 %{"2" => %{"reason" => nil}}
+               ]
+             }
+
+      assert cleared.changes == %{
+               "session_not_applied" => [%{"2" => %{"reason" => nil}}, nil]
+             }
+    end
+
+    test "records the status and per-session map of a deleted row", %{student: student, jee: jee} do
+      {:ok, record} =
+        StudentExamRecords.create_student_exam_record(%{
+          student_id: student.id,
+          exam_id: jee.id,
+          application_status: "not_applied",
+          session_not_applied: %{"1" => %{"reason" => "Unwell"}}
+        })
+
+      {:ok, _} = StudentExamRecords.delete_student_exam_record(record)
+
+      assert [_created, deleted] = StudentExamRecordHistory.list_for_record(record.id)
+      assert deleted.action == "deleted"
+      assert deleted.changes["application_status"] == ["not_applied", nil]
+      assert deleted.changes["session_not_applied"] == [%{"1" => %{"reason" => "Unwell"}}, nil]
+      refute Map.has_key?(deleted.changes, "application_number")
     end
 
     test "stores nil for source and actor_email when omitted", %{student: student, jee: jee} do

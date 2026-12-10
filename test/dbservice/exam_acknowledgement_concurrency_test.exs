@@ -284,4 +284,172 @@ defmodule Dbservice.ExamAcknowledgementConcurrencyTest do
       end
     end)
   end
+
+  defp count_records(student, exam) do
+    StudentExamRecord
+    |> where([r], r.student_id == ^student.id and r.exam_id == ^exam.id)
+    |> Repo.aggregate(:count)
+  end
+
+  test "racing two not-applied saves for a student with no record leaves one record" do
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      for _ <- 1..10 do
+        {user, student} =
+          student_fixture(%{student_id: "conc-na-#{System.unique_integer([:positive])}"})
+
+        ex = create_exam("NEET Conc NA")
+
+        save = fn reason ->
+          fn ->
+            StudentExamRecords.upsert_student_exam_record(%{
+              student_id: student.id,
+              exam_id: ex.id,
+              exam_year: 2027,
+              application_status: "not_applied",
+              not_applied_reason: reason
+            })
+          end
+        end
+
+        try do
+          {result_a, result_b} = run_barrier_race(save.("first"), save.("second"))
+
+          assert {:ok, {outcome_a, %StudentExamRecord{} = record_a}} = result_a
+          assert {:ok, {outcome_b, %StudentExamRecord{} = record_b}} = result_b
+
+          # Neither row lock nor unique index stands between two inserts, so
+          # it is the per-student lock that makes the second save an update.
+          assert Enum.sort([outcome_a, outcome_b]) == [:created, :updated]
+          assert record_a.id == record_b.id
+          assert count_records(student, ex) == 1
+
+          assert ["created", "updated"] =
+                   record_a.id
+                   |> StudentExamRecordHistory.list_for_record()
+                   |> Enum.map(& &1.action)
+        after
+          cleanup_unboxed_records(user.id, student.id, ex.id)
+        end
+      end
+    end)
+  end
+
+  test "racing a not-applied save against an applied save for the same exam leaves one record" do
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      for _ <- 1..10 do
+        {user, student} =
+          student_fixture(%{student_id: "conc-mix-#{System.unique_integer([:positive])}"})
+
+        ex = create_exam("NEET Conc Mixed")
+        number = "APP#{System.unique_integer([:positive])}"
+
+        try do
+          {not_applied_result, applied_result} =
+            run_barrier_race(
+              fn ->
+                StudentExamRecords.upsert_student_exam_record(%{
+                  student_id: student.id,
+                  exam_id: ex.id,
+                  application_status: "not_applied"
+                })
+              end,
+              fn ->
+                StudentExamRecords.upsert_student_exam_record(%{
+                  student_id: student.id,
+                  exam_id: ex.id,
+                  application_number: number
+                })
+              end
+            )
+
+          assert {:ok, {not_applied_outcome, not_applied}} = not_applied_result
+          assert {:ok, {applied_outcome, applied}} = applied_result
+          assert Enum.sort([not_applied_outcome, applied_outcome]) == [:created, :updated]
+          assert not_applied.id == applied.id
+          assert count_records(student, ex) == 1
+
+          # Whichever save came second decided what the record says.
+          stored = Repo.get!(StudentExamRecord, applied.id)
+
+          case applied_outcome do
+            :updated ->
+              assert %StudentExamRecord{
+                       application_status: "applied",
+                       application_number: ^number
+                     } = stored
+
+            :created ->
+              assert %StudentExamRecord{
+                       application_status: "not_applied",
+                       application_number: nil
+                     } = stored
+          end
+        after
+          cleanup_unboxed_records(user.id, student.id, ex.id)
+        end
+      end
+    end)
+  end
+
+  test "racing an upload against marking not applied never leaves a live file on a not-applied record" do
+    Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fn ->
+      for _ <- 1..5 do
+        {user, student} =
+          student_fixture(%{student_id: "conc-flip-#{System.unique_integer([:positive])}"})
+
+        ex = create_exam("NEET Conc Flip")
+
+        {:ok, record} =
+          StudentExamRecords.create_student_exam_record(%{
+            student_id: student.id,
+            exam_id: ex.id,
+            application_number: "APP#{System.unique_integer([:positive])}"
+          })
+
+        try do
+          {flip_result, upload_result} =
+            run_barrier_race(
+              fn ->
+                StudentExamRecords.upsert_student_exam_record(%{
+                  student_id: student.id,
+                  exam_id: ex.id,
+                  application_status: "not_applied"
+                })
+              end,
+              fn ->
+                LmsStudentDocuments.create_lms_student_document(ack_attrs(student, record, nil))
+              end
+            )
+
+          assert {:ok, {:updated, %StudentExamRecord{application_status: "not_applied"}}} =
+                   flip_result
+
+          live =
+            LmsStudentDocument
+            |> where([d], d.student_exam_record_id == ^record.id and is_nil(d.deleted_at))
+            |> Repo.all()
+
+          assert live == []
+
+          case upload_result do
+            {:ok, doc} ->
+              # The upload locked the record first, so the flip retired it.
+              assert Repo.get!(LmsStudentDocument, doc.id).deleted_at != nil
+              history = StudentExamRecordHistory.list_for_record(record.id)
+
+              assert Enum.any?(history, fn h ->
+                       h.action == "document_retired" and h.document_id == doc.id and
+                         h.changes["reason"] == "marked_not_applied"
+                     end)
+
+            {:error, %Ecto.Changeset{} = changeset} ->
+              # The flip locked the record first, so the upload was refused.
+              assert changeset.errors[:student_exam_record_id]
+          end
+        after
+          cleanup_unboxed_records(user.id, student.id, ex.id)
+        end
+      end
+    end)
+  end
 end

@@ -14,7 +14,27 @@ defmodule DbserviceWeb.SwaggerSchema.StudentExamRecord do
             id(:integer, "Record ID", required: true)
             student_id(:integer, "Student ID", required: true)
             exam_id(:integer, "Exam ID", required: true)
-            application_number(:string, "Application number on the exam portal", required: true)
+
+            application_number(
+              :string,
+              "Application number on the exam portal. Required when application_status is " <>
+                "applied; must be blank when it is not_applied, and is cleared when a record " <>
+                "is changed to not_applied"
+            )
+
+            application_status(
+              :string,
+              "Whether the student applied for the exam. Defaults to applied on create; " <>
+                "left out of an update, it is unchanged. Null and blank are rejected",
+              enum: ["applied", "not_applied"],
+              default: "applied"
+            )
+
+            not_applied_reason(
+              :string,
+              "Optional reason the student did not apply (at most 1000 characters). " <>
+                "Cleared whenever application_status is applied"
+            )
 
             application_password(
               :string,
@@ -36,7 +56,17 @@ defmodule DbserviceWeb.SwaggerSchema.StudentExamRecord do
 
             sessions_applied(
               Schema.array(:integer),
-              "Session numbers the student applied for, for an exam that runs more than once a year"
+              "Session numbers the student applied for, for an exam that runs more than once " <>
+                "a year. Must be empty when application_status is not_applied, and is cleared " <>
+                "when a record is changed to not_applied"
+            )
+
+            session_not_applied(
+              :object,
+              "Sessions the student did not apply for, for an exam that runs more than once a " <>
+                "year: session number (\"1\" to \"4\") to {\"reason\": string or null}. " <>
+                "Must not name a session that is in sessions_applied. An empty object is " <>
+                "stored as null"
             )
 
             exam_email(:string, "Email ID the student registered for the exam with")
@@ -60,6 +90,8 @@ defmodule DbserviceWeb.SwaggerSchema.StudentExamRecord do
             student_id: 123,
             exam_id: 456,
             application_number: "JEE2026001234",
+            application_status: "applied",
+            not_applied_reason: nil,
             application_password: nil,
             application_password_ciphertext: "AQICAHh0ZXN0LWNpcGhlcnRleHQ=",
             date: "2026-01-24",
@@ -67,7 +99,8 @@ defmodule DbserviceWeb.SwaggerSchema.StudentExamRecord do
             percentile: 98.76,
             all_india_rank: 15_432,
             category_rank: 2301,
-            sessions_applied: [1, 2],
+            sessions_applied: [1],
+            session_not_applied: %{"2" => %{"reason" => "Fee not paid"}},
             exam_email: "student@example.com",
             exam_phone: "9876543210",
             exam_roll_no: "JE26010234",

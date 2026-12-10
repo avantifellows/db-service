@@ -22,8 +22,32 @@ defmodule Dbservice.Exams.StudentExamRecord do
   # of KMS.
   @max_password_ciphertext_length 8192
 
+  # Whether the student applied for the exam at all. A row that says
+  # "not_applied" records the answer "no" (optionally with a reason) and so
+  # holds no application number and no sittings.
+  @applied "applied"
+  @not_applied "not_applied"
+  @application_statuses [@applied, @not_applied]
+
+  # A reason is a sentence or two typed by a school. The columns are text and
+  # jsonb, so the cap is ours: it keeps a pasted document out of the row.
+  @max_reason_length 1000
+
+  # `session_not_applied` is keyed by session number. JSON object keys are
+  # strings, so the stored keys are the strings "1".."4".
+  @session_keys Enum.map(1..@max_exam_session, &Integer.to_string/1)
+
+  def applied, do: @applied
+  def not_applied, do: @not_applied
+
   schema "student_exam_record" do
     field :application_number, :string
+    field :application_status, :string, default: @applied
+    field :not_applied_reason, :string
+    # Sittings of a multi-session exam the student did not apply for, kept
+    # beside `sessions_applied` so one row can say "applied for Session 1, not
+    # for Session 2": %{"2" => %{"reason" => "Fee not paid"}}.
+    field :session_not_applied, :map
     # Legacy plaintext, retired by application_password_ciphertext and dropped
     # once the backfill has re-encrypted every value.
     field :application_password, :string
@@ -47,13 +71,31 @@ defmodule Dbservice.Exams.StudentExamRecord do
     timestamps()
   end
 
-  @doc false
+  @doc """
+  Builds the changeset for a create or an update.
+
+  `application_status` is "applied" or "not_applied". Left out, it is "applied"
+  on a new row and unchanged on an existing one; sent, it must be one of the
+  two (null and blank are rejected).
+
+    * "applied" requires `application_number` and clears `not_applied_reason`.
+    * "not_applied" holds no application: a stored `application_number` and
+      `sessions_applied` are cleared, and sending either one non-blank in the
+      same request is rejected rather than silently dropped.
+
+  `session_not_applied` maps a session number ("1".."#{@max_exam_session}") to
+  `%{"reason" => string | nil}`. It must not name a session that is also in
+  `sessions_applied`, and an empty map is stored as NULL.
+  """
   def changeset(student_exam_record, attrs) do
     student_exam_record
     |> cast(attrs, [
       :student_id,
       :exam_id,
       :application_number,
+      :application_status,
+      :not_applied_reason,
+      :session_not_applied,
       :application_password,
       :application_password_ciphertext,
       :date,
@@ -67,7 +109,9 @@ defmodule Dbservice.Exams.StudentExamRecord do
       :exam_roll_no,
       :exam_year
     ])
-    |> validate_required([:student_id, :application_number, :exam_id])
+    |> validate_required([:student_id, :exam_id])
+    |> validate_application_status()
+    |> trim_to_nil(:not_applied_reason)
     |> trim_to_nil(:exam_email)
     |> trim_to_nil(:exam_phone)
     |> trim_to_nil(:exam_roll_no)
@@ -92,9 +136,71 @@ defmodule Dbservice.Exams.StudentExamRecord do
     )
     |> normalize_sessions_applied()
     |> validate_sessions_applied()
+    |> normalize_session_not_applied()
+    |> apply_application_status()
+    |> validate_length(:not_applied_reason, max: @max_reason_length)
+    |> validate_sessions_disjoint()
     |> validate_password_ciphertext()
     |> retire_superseded_password()
+    |> check_constraint(:application_status,
+      name: :student_exam_record_application_status_check,
+      message: "is invalid"
+    )
   end
+
+  # A status that is sent must be one of the two values. `cast/3` would turn a
+  # blank string into the column default, which on an existing "not_applied"
+  # row would quietly flip it to "applied" - so a blank is treated as the null
+  # it stands for, and both are rejected.
+  defp validate_application_status(%Ecto.Changeset{params: params} = changeset) do
+    changeset =
+      case params do
+        %{"application_status" => value} when is_binary(value) ->
+          if String.trim(value) == "",
+            do: force_change(changeset, :application_status, nil),
+            else: changeset
+
+        _ ->
+          changeset
+      end
+
+    changeset
+    |> validate_required([:application_status])
+    |> validate_inclusion(:application_status, @application_statuses,
+      message: "must be one of: #{Enum.join(@application_statuses, ", ")}"
+    )
+  end
+
+  # Keeps the rest of the row in step with the status. An unrecognised status
+  # already carries its own error and is otherwise read as "applied", the
+  # default, so the caller also hears about a missing application number.
+  defp apply_application_status(changeset) do
+    case get_field(changeset, :application_status) do
+      @not_applied ->
+        changeset
+        |> clear_for_not_applied(:application_number, &present_string?/1)
+        |> clear_for_not_applied(:sessions_applied, &non_empty_list?/1)
+
+      _applied ->
+        changeset
+        |> validate_required([:application_number])
+        |> put_change(:not_applied_reason, nil)
+    end
+  end
+
+  # What the row already holds is cleared: marking a student "not applied" is
+  # how an application is withdrawn. What the request itself sends is not - a
+  # caller that sends a number together with "not_applied" has contradicted
+  # itself, and dropping the number would hide which half was the mistake.
+  defp clear_for_not_applied(%Ecto.Changeset{params: params} = changeset, field, sent?) do
+    if sent?.((params || %{})[Atom.to_string(field)]) do
+      add_error(changeset, field, "must be blank when application_status is #{@not_applied}")
+    else
+      put_change(changeset, field, nil)
+    end
+  end
+
+  defp non_empty_list?(value), do: is_list(value) and value != []
 
   defp validate_password_ciphertext(changeset) do
     changeset
@@ -156,5 +262,91 @@ defmodule Dbservice.Exams.StudentExamRecord do
         [sessions_applied: "must be session numbers between 1 and #{@max_exam_session}"]
       end
     end)
+  end
+
+  # Stored in one shape only - %{"2" => %{"reason" => "..." | nil}} - so the
+  # same answer always compares equal and a re-save of it is a no-op. An empty
+  # map says no more than no answer at all, so it is stored as NULL.
+  defp normalize_session_not_applied(changeset) do
+    case fetch_change(changeset, :session_not_applied) do
+      {:ok, sessions} when is_map(sessions) ->
+        case normalize_session_entries(sessions) do
+          {:ok, normalized} -> put_change(changeset, :session_not_applied, normalized)
+          {:error, message} -> add_error(changeset, :session_not_applied, message)
+        end
+
+      _ ->
+        changeset
+    end
+  end
+
+  defp normalize_session_entries(sessions) do
+    sessions
+    |> Enum.reduce_while({:ok, %{}}, fn {session, entry}, {:ok, acc} ->
+      with :ok <- validate_session_key(session),
+           {:ok, reason} <- normalize_session_reason(entry) do
+        {:cont, {:ok, Map.put(acc, session, %{"reason" => reason})}}
+      else
+        {:error, message} -> {:halt, {:error, message}}
+      end
+    end)
+    |> case do
+      {:ok, normalized} when map_size(normalized) == 0 -> {:ok, nil}
+      result -> result
+    end
+  end
+
+  defp validate_session_key(session) when session in @session_keys, do: :ok
+
+  defp validate_session_key(_session) do
+    {:error, "keys must be session numbers between 1 and #{@max_exam_session}"}
+  end
+
+  # Each session takes an object holding nothing but an optional reason. A
+  # struct is a map too, so it is ruled out by name.
+  defp normalize_session_reason(entry) when is_map(entry) and not is_struct(entry) do
+    case {Map.keys(entry) -- ["reason"], Map.get(entry, "reason")} do
+      {[], nil} -> {:ok, nil}
+      {[], reason} when is_binary(reason) -> trim_session_reason(reason)
+      _ -> invalid_session_entry()
+    end
+  end
+
+  defp normalize_session_reason(_entry), do: invalid_session_entry()
+
+  defp trim_session_reason(reason) do
+    case String.trim(reason) do
+      "" ->
+        {:ok, nil}
+
+      trimmed ->
+        if String.length(trimmed) <= @max_reason_length,
+          do: {:ok, trimmed},
+          else: {:error, "reasons should be at most #{@max_reason_length} character(s)"}
+    end
+  end
+
+  defp invalid_session_entry do
+    {:error, ~s(each session must be an object with only an optional "reason" string)}
+  end
+
+  # A sitting is either applied for or not. Checked on the row as it will be
+  # stored, so a request that changes one side is held against the other side
+  # as it stands.
+  defp validate_sessions_disjoint(changeset) do
+    applied = get_field(changeset, :sessions_applied) || []
+    not_applied = get_field(changeset, :session_not_applied) || %{}
+
+    case Enum.filter(applied, &Map.has_key?(not_applied, Integer.to_string(&1))) do
+      [] ->
+        changeset
+
+      overlap ->
+        add_error(
+          changeset,
+          :session_not_applied,
+          "must not include a session that is in sessions_applied (#{Enum.join(overlap, ", ")})"
+        )
+    end
   end
 end
