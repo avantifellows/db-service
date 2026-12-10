@@ -4,10 +4,8 @@ defmodule DbserviceWeb.ResourceController do
   import Ecto.Query
 
   alias Dbservice.Chapters.Chapter
-  alias Dbservice.Languages
   alias Dbservice.Languages.Language
   alias Dbservice.Paragraphs
-  alias Dbservice.ProblemLanguages
   alias Dbservice.Repo
   alias Dbservice.ResourceCurriculums
   alias Dbservice.Resources
@@ -199,23 +197,23 @@ defmodule DbserviceWeb.ResourceController do
 
     with {:ok, %Resource{} = resource} <-
            Resources.update_resource_and_associations(resource, params) do
-      render_updated_resource(conn, resource, params)
+      render_updated_resource(conn, resource)
     end
   end
 
-  # For problems, the response must also include the problem_lang data (meta_data)
-  # and, for comprehension subtypes, the associated paragraph. Reuse the same
-  # representation as GET /api/resource/problem/.../... . Fall back to the base
-  # resource representation when the language data cannot be resolved.
-  defp render_updated_resource(conn, %Resource{type: "problem"} = resource, params) do
-    case fetch_problem_lang_for_render(resource, params["lang_code"]) do
-      {%ProblemLanguage{} = problem_lang, resource_curriculum} ->
+  # For problems, render the same shape as GET /api/resource/problem/:id: every
+  # language in lang_versions plus, for comprehension subtypes, the shared
+  # paragraph. Fall back to the base resource representation when the problem
+  # has no curriculum mapping.
+  defp render_updated_resource(conn, %Resource{type: "problem"} = resource) do
+    case first_resource_curriculum(resource) do
+      %_{} = resource_curriculum ->
+        resource = Repo.preload(resource, [problem_language: :paragraph], force: true)
+
         render(conn, :problem_lang,
           resource: resource,
-          meta_data: problem_lang.meta_data,
-          lang_code: problem_lang.language.code,
           resource_curriculum: resource_curriculum,
-          paragraph: problem_lang.paragraph
+          paragraph: paragraph_for_all_languages(resource)
         )
 
       nil ->
@@ -223,31 +221,8 @@ defmodule DbserviceWeb.ResourceController do
     end
   end
 
-  defp render_updated_resource(conn, resource, _params) do
+  defp render_updated_resource(conn, resource) do
     render(conn, :show, resource: resource)
-  end
-
-  defp fetch_problem_lang_for_render(resource, lang_code) do
-    with %ProblemLanguage{} = problem_lang <- get_problem_language(resource, lang_code),
-         %_{} = resource_curriculum <- first_resource_curriculum(resource) do
-      {Repo.preload(problem_lang, [:paragraph, :language]), resource_curriculum}
-    else
-      _ -> nil
-    end
-  end
-
-  defp get_problem_language(resource, lang_code) when is_binary(lang_code) and lang_code != "" do
-    case Languages.get_language_by_code(lang_code) do
-      %Language{id: lang_id} ->
-        ProblemLanguages.get_problem_language_by_problem_id_and_language_id(resource.id, lang_id)
-
-      _ ->
-        nil
-    end
-  end
-
-  defp get_problem_language(resource, _lang_code) do
-    Repo.one(from(pl in ProblemLanguage, where: pl.res_id == ^resource.id, limit: 1))
   end
 
   defp first_resource_curriculum(resource) do
@@ -750,9 +725,9 @@ defmodule DbserviceWeb.ResourceController do
     end
   end
 
-  # New multi-language path (issues #602/#603): one problem_lang row per
-  # lang_versions entry. Takes precedence over the flat lang_code/meta_data
-  # format when both are present.
+  # One problem_lang row per lang_versions entry (issues #602/#603). A problem
+  # must carry at least one; the old flat lang_code + meta_data body is no
+  # longer accepted (issue #679).
   defp insert_problem_language(resource, %{"lang_versions" => [_ | _] = lang_versions} = params) do
     params = resolve_shared_paragraph_for_lang_versions(resource, params)
 
@@ -770,13 +745,8 @@ defmodule DbserviceWeb.ResourceController do
     end)
   end
 
-  # Old single-language path — kept for backward compatibility until the new
-  # frontend (which sends lang_versions) is deployed.
-  defp insert_problem_language(resource, %{"lang_code" => lang_code} = params)
-       when not is_nil(lang_code) do
-    if language = Repo.get_by(Language, code: lang_code) do
-      do_insert_problem_language(resource, params, language.id)
-    end
+  defp insert_problem_language(%Resource{type: "problem"}, _params) do
+    Repo.rollback({:language_error, Resources.lang_versions_required_message()})
   end
 
   defp insert_problem_language(_, _), do: :ok
@@ -1142,14 +1112,6 @@ defmodule DbserviceWeb.ResourceController do
     parameters do
       testId(:path, :integer, "The ID of the test resource", required: true)
 
-      langCode(
-        :query,
-        :string,
-        "The code of the language to fetch problems in (e.g., 'en', 'hi'). " <>
-          "Omit to get every problem once with all languages in lang_versions.",
-        required: false
-      )
-
       curriculumId(
         :query,
         :integer,
@@ -1168,38 +1130,18 @@ defmodule DbserviceWeb.ResourceController do
 
   GET /api/resource/test/:id/problems
 
-  - `lang_code` (optional): when given, returns problems in that single language
-    (top-level meta_data is that language); when omitted, every problem is
-    returned once with all languages in `lang_versions`.
+  Every problem is returned once with all its languages in `lang_versions`.
+  There is no `lang_code` filter (issue #679); callers filter by language.
+
   - `curriculum_id` (optional, deprecated): each problem has exactly one
     resource_curriculum row, so no curriculum filtering is needed. Accepted for
     backward compatibility and ignored when absent (issue #651).
   """
   def test_problems(conn, %{"id" => test_id} = params) do
     test_id = String.to_integer(test_id)
-    lang_code = params["lang_code"]
     curriculum_id = param_as_integer(params, "curriculum_id")
 
-    conn
-    |> render_test_problems(fetch_test_problems(test_id, lang_code, curriculum_id), lang_code)
-  end
-
-  defp fetch_test_problems(test_id, lang_code, curriculum_id)
-       when is_binary(lang_code) and lang_code != "" do
-    Resources.get_problems_by_test_and_language(test_id, lang_code, curriculum_id)
-  end
-
-  defp fetch_test_problems(test_id, _lang_code, curriculum_id) do
-    Resources.get_problems_by_test(test_id, curriculum_id)
-  end
-
-  defp render_test_problems(conn, result, lang_code) do
-    case result do
-      {:error, :language_not_found} ->
-        conn
-        |> put_status(:not_found)
-        |> json(%{error: "Language with code '#{lang_code}' not found"})
-
+    case Resources.get_problems_by_test(test_id, curriculum_id) do
       {:error, :test_not_found} ->
         conn
         |> put_status(:not_found)
@@ -1225,9 +1167,8 @@ defmodule DbserviceWeb.ResourceController do
       "Returns the problems of a chapter. An optional topic_id narrows the result to " <>
         "problems tagged with that topic; a problem may carry several topics (including " <>
         "topics from other chapters) and is still returned once. Problems with no topic " <>
-        "at all are listed. When lang_code is given, results are limited to that language " <>
-        "(top-level meta_data is that language). When lang_code is omitted, every problem " <>
-        "is returned once with all languages in lang_versions for client-side filtering. " <>
+        "at all are listed. Every problem is returned once with all its languages in " <>
+        "lang_versions; there is no lang_code filter, callers filter by language. " <>
         "Problems are ordered by code, then id. Paging is opt-in: send limit (with an " <>
         "optional offset) for one page at a time; omit limit and every matching problem is " <>
         "returned, as before. The x-total-count response header carries the number of " <>
@@ -1254,8 +1195,6 @@ defmodule DbserviceWeb.ResourceController do
         required: false
       )
 
-      lang_code(:query, :string, "Language code (omit for all languages)", required: false)
-
       limit(
         :query,
         :integer,
@@ -1276,7 +1215,7 @@ defmodule DbserviceWeb.ResourceController do
         :boolean,
         "When true, also include comprehension problems that share a paragraph with any " <>
           "comprehension problem in the result, even if they belong to a different chapter " <>
-          "or topic (curriculum_id and lang_code still apply). A sibling that matches the " <>
+          "or topic (curriculum_id still applies). A sibling that matches the " <>
           "filter itself is listed on its own page; one that does not is appended to the " <>
           "page holding the first matching problem of that paragraph, so a page may be " <>
           "longer than limit. x-total-count excludes these siblings.",
@@ -1295,7 +1234,7 @@ defmodule DbserviceWeb.ResourceController do
 
     case problem_listing_scope(params) do
       {:ok, scope} ->
-        fetch_problems_for_language(conn, scope, curriculum_id, params["lang_code"], params)
+        list_problems(conn, scope, curriculum_id, params)
 
       :error ->
         conn
@@ -1330,38 +1269,10 @@ defmodule DbserviceWeb.ResourceController do
     end
   end
 
-  defp fetch_problems_for_language(conn, scope, curriculum_id, lang_code, params)
-       when is_binary(lang_code) and lang_code != "" do
-    case Repo.get_by(Language, code: lang_code) do
-      nil ->
-        conn
-        |> put_status(:not_found)
-        |> json(%{error: "Language not found"})
-
-      _language ->
-        {page_query, total_count} =
-          scope
-          |> problems_query(curriculum_id, lang_code)
-          |> page_of_problems(problem_page(params))
-
-        matching =
-          page_query
-          |> Repo.all()
-          |> Enum.uniq_by(& &1.resource.id)
-          |> preload_paragraphs()
-
-        problems = maybe_add_paragraph_siblings(matching, params, scope, curriculum_id, lang_code)
-
-        conn
-        |> put_total_count(total_count, matching)
-        |> render("problems.json", problems: problems)
-    end
-  end
-
-  defp fetch_problems_for_language(conn, scope, curriculum_id, _lang_code, params) do
+  defp list_problems(conn, scope, curriculum_id, params) do
     {page_query, total_count} =
       scope
-      |> problems_query_all_langs(curriculum_id)
+      |> problems_query(curriculum_id)
       |> page_of_problems(problem_page(params))
 
     matching =
@@ -1369,7 +1280,7 @@ defmodule DbserviceWeb.ResourceController do
       |> Repo.all()
       |> Enum.uniq_by(& &1.resource.id)
 
-    problems = maybe_add_paragraph_siblings_all_langs(matching, params, scope, curriculum_id)
+    problems = maybe_add_paragraph_siblings(matching, params, scope, curriculum_id)
 
     conn
     |> put_total_count(total_count, matching)
@@ -1387,8 +1298,8 @@ defmodule DbserviceWeb.ResourceController do
     do: put_resp_header(conn, "x-total-count", Integer.to_string(total_count))
 
   # A page is cut over distinct problem ids and the rows then fetched for exactly
-  # those ids: the resource_curriculum join (and problem_lang, in the
-  # single-language shape) can emit several rows for one problem, so a LIMIT on
+  # those ids: the resource_curriculum join can emit several rows for one
+  # problem, so a LIMIT on
   # the joined query would hand back short or repeated pages.
   #
   # Returns the row query for this page plus the total number of matching
@@ -1423,43 +1334,6 @@ defmodule DbserviceWeb.ResourceController do
     |> select([resource: r], %{id: r.id, code: r.code})
   end
 
-  # Scoped by chapter, not topic (issue #785): a problem's chapter is the one
-  # thing it always has exactly one of, and joining resource_topic here would
-  # both hide problems with no topic and return multi-topic problems more than
-  # once. Topic is applied separately, as a filter.
-  #
-  # The chapter join is a LEFT join so that the deprecated topic-only listing
-  # keeps returning a problem that has no resource_chapter row (the backfill
-  # migration leaves none behind, but the legacy path should not depend on it).
-  # A chapter-scoped request filters on rch.chapter_id, which drops those rows.
-  defp problems_base_query(curriculum_id, lang_code) do
-    from(r in Resource,
-      as: :resource,
-      left_join: rch in ResourceChapter,
-      as: :resource_chapter,
-      on: rch.resource_id == r.id,
-      join: rc in ResourceCurriculum,
-      as: :resource_curriculum,
-      on: rc.resource_id == r.id,
-      join: pl in ProblemLanguage,
-      as: :problem_lang,
-      on: pl.res_id == r.id,
-      join: l in Language,
-      on: l.id == pl.lang_id,
-      where: l.code == ^lang_code,
-      where: r.type == "problem",
-      order_by: [asc: r.code, asc: r.id],
-      select: %{
-        resource: r,
-        chapter_id: rch.chapter_id,
-        resource_curriculums: [rc],
-        requested_curriculum_id: rc.curriculum_id,
-        problem_lang: pl
-      }
-    )
-    |> maybe_filter_by_curriculum(curriculum_id)
-  end
-
   # curriculum_id is optional (issue #651). Each problem belongs to a single
   # curriculum, so when it is omitted the ResourceCurriculum join already yields
   # that one row; when provided, restrict to it for backward compatibility.
@@ -1469,15 +1343,9 @@ defmodule DbserviceWeb.ResourceController do
     from([resource_curriculum: rc] in query, where: rc.curriculum_id == ^curriculum_id)
   end
 
-  defp problems_query(scope, curriculum_id, lang_code) do
+  defp problems_query(scope, curriculum_id) do
     curriculum_id
-    |> problems_base_query(lang_code)
-    |> apply_listing_scope(scope)
-  end
-
-  defp problems_query_all_langs(scope, curriculum_id) do
-    curriculum_id
-    |> problems_base_query_all_langs()
+    |> problems_base_query()
     |> apply_listing_scope(scope)
   end
 
@@ -1508,47 +1376,6 @@ defmodule DbserviceWeb.ResourceController do
     )
   end
 
-  defp preload_paragraphs(problems) do
-    Enum.map(problems, fn p ->
-      %{p | problem_lang: Repo.preload(p.problem_lang, :paragraph)}
-    end)
-  end
-
-  defp maybe_add_paragraph_siblings(problems, params, scope, curriculum_id, lang_code) do
-    if params["include_paragraph_siblings"] == "true" do
-      paragraph_ids =
-        problems
-        |> Enum.map(fn p -> Map.get(p.problem_lang, :paragraph_id) end)
-        |> Enum.reject(&is_nil/1)
-        |> Enum.uniq()
-
-      add_paragraph_siblings(problems, paragraph_ids, scope, curriculum_id, lang_code)
-    else
-      problems
-    end
-  end
-
-  defp add_paragraph_siblings(problems, [], _scope, _curriculum_id, _lang_code), do: problems
-
-  defp add_paragraph_siblings(problems, paragraph_ids, scope, curriculum_id, lang_code) do
-    members =
-      scope
-      |> passage_members_query(curriculum_id, lang_code, paragraph_ids)
-      |> Repo.all()
-
-    {owned_paragraph_ids, matching_res_ids} = passage_ownership(members, problems)
-
-    siblings =
-      owned_paragraph_ids
-      |> paragraph_siblings_query(curriculum_id, lang_code)
-      |> Repo.all()
-      |> Enum.reject(fn p -> MapSet.member?(matching_res_ids, p.resource.id) end)
-      |> Enum.uniq_by(& &1.resource.id)
-      |> preload_paragraphs()
-
-    problems ++ siblings
-  end
-
   # Which passages this page is responsible for, and every matching problem that
   # belongs to them.
   #
@@ -1570,29 +1397,19 @@ defmodule DbserviceWeb.ResourceController do
     {owned_paragraph_ids, MapSet.new(members, & &1.id)}
   end
 
-  defp passage_members_query(scope, curriculum_id, lang_code, paragraph_ids) do
-    scope
-    |> problems_query(curriculum_id, lang_code)
-    |> exclude(:select)
-    |> distinct(true)
-    |> where([problem_lang: pl], pl.paragraph_id in ^paragraph_ids)
-    |> select([resource: r, problem_lang: pl], %{
-      id: r.id,
-      code: r.code,
-      paragraph_id: pl.paragraph_id
-    })
-  end
-
-  defp paragraph_siblings_query(paragraph_ids, curriculum_id, lang_code) do
-    from([problem_lang: pl] in problems_base_query(curriculum_id, lang_code),
-      where: pl.paragraph_id in ^paragraph_ids
-    )
-  end
-
-  # All-languages counterpart of problems_base_query/2. No problem_lang/language
-  # join, so a problem appears at most once regardless of how many languages it
-  # has; the per-language data is attached as lang_versions by the JSON layer.
-  defp problems_base_query_all_langs(curriculum_id) do
+  # Scoped by chapter, not topic (issue #785): a problem's chapter is the one
+  # thing it always has exactly one of, and joining resource_topic here would
+  # both hide problems with no topic and return multi-topic problems more than
+  # once. Topic is applied separately, as a filter.
+  #
+  # The chapter join is a LEFT join so that the deprecated topic-only listing
+  # keeps returning a problem that has no resource_chapter row (the backfill
+  # migration leaves none behind, but the legacy path should not depend on it).
+  # A chapter-scoped request filters on rch.chapter_id, which drops those rows.
+  #
+  # No problem_lang join, so a problem appears at most once however many
+  # languages it has; the JSON layer attaches them all as lang_versions.
+  defp problems_base_query(curriculum_id) do
     from(r in Resource,
       as: :resource,
       left_join: rch in ResourceChapter,
@@ -1613,7 +1430,7 @@ defmodule DbserviceWeb.ResourceController do
     |> maybe_filter_by_curriculum(curriculum_id)
   end
 
-  defp maybe_add_paragraph_siblings_all_langs(problems, params, scope, curriculum_id) do
+  defp maybe_add_paragraph_siblings(problems, params, scope, curriculum_id) do
     if params["include_paragraph_siblings"] == "true" do
       res_ids = Enum.map(problems, & &1.resource.id)
 
@@ -1625,18 +1442,18 @@ defmodule DbserviceWeb.ResourceController do
         )
         |> Repo.all()
 
-      add_paragraph_siblings_all_langs(problems, paragraph_ids, scope, curriculum_id)
+      add_paragraph_siblings(problems, paragraph_ids, scope, curriculum_id)
     else
       problems
     end
   end
 
-  defp add_paragraph_siblings_all_langs(problems, [], _scope, _curriculum_id), do: problems
+  defp add_paragraph_siblings(problems, [], _scope, _curriculum_id), do: problems
 
-  defp add_paragraph_siblings_all_langs(problems, paragraph_ids, scope, curriculum_id) do
+  defp add_paragraph_siblings(problems, paragraph_ids, scope, curriculum_id) do
     members =
       scope
-      |> passage_members_query_all_langs(curriculum_id, paragraph_ids)
+      |> passage_members_query(curriculum_id, paragraph_ids)
       |> Repo.all()
 
     {owned_paragraph_ids, matching_res_ids} = passage_ownership(members, problems)
@@ -1651,7 +1468,7 @@ defmodule DbserviceWeb.ResourceController do
       |> Repo.all()
 
     siblings =
-      from([resource: r] in problems_base_query_all_langs(curriculum_id),
+      from([resource: r] in problems_base_query(curriculum_id),
         where: r.id in ^sibling_res_ids
       )
       |> Repo.all()
@@ -1661,9 +1478,9 @@ defmodule DbserviceWeb.ResourceController do
     problems ++ siblings
   end
 
-  defp passage_members_query_all_langs(scope, curriculum_id, paragraph_ids) do
+  defp passage_members_query(scope, curriculum_id, paragraph_ids) do
     scope
-    |> problems_query_all_langs(curriculum_id)
+    |> problems_query(curriculum_id)
     |> exclude(:select)
     |> distinct(true)
     |> join(:inner, [resource: r], pl in ProblemLanguage,
@@ -1679,80 +1496,15 @@ defmodule DbserviceWeb.ResourceController do
   end
 
   swagger_path :get_problem do
-    get("/api/resource/problem/{problem_id}/{lang_code}/{curriculum_id}")
-
-    parameters do
-      problem_id(:path, :integer, "The id of the problem resource", required: true)
-      lang_code(:path, :string, "The language code", required: true)
-      curriculum_id(:path, :integer, "The curriculum ID", required: true)
-    end
-
-    response(200, "OK", Schema.ref(:ProblemResource))
-    response(404, "Not Found")
-  end
-
-  @doc """
-  Get a specific problem by resource ID, language code and curriculum ID.
-
-  This endpoint returns problem data by joining the resource and problem_lang tables
-  based on the provided problem_id, lang_code and curriculum_id parameters.
-  """
-  def get_problem(conn, %{
-        "problem_id" => res_id,
-        "lang_code" => lang_code,
-        "curriculum_id" => curriculum_id
-      }) do
-    query =
-      from(p in ProblemLanguage,
-        join: r in Resource,
-        on: r.id == p.res_id,
-        join: l in Language,
-        on: l.id == p.lang_id,
-        where: p.res_id == ^res_id and l.code == ^lang_code,
-        preload: [:paragraph, resource: {r, [:resource_curriculum]}, language: l]
-      )
-
-    case Repo.one(query) do
-      nil ->
-        conn
-        |> put_status(:not_found)
-        |> json(%{error: "Problem not found for given inputs"})
-
-      problem_lang ->
-        resource_curriculum =
-          Enum.find(problem_lang.resource.resource_curriculum, fn rc ->
-            rc.curriculum_id == String.to_integer(curriculum_id)
-          end)
-
-        case resource_curriculum do
-          nil ->
-            conn
-            |> put_status(:not_found)
-            |> json(%{error: "No resource found for given curriculum_id"})
-
-          rc ->
-            render(conn, "problem_lang.json",
-              resource: problem_lang.resource,
-              meta_data: problem_lang.meta_data,
-              lang_code: problem_lang.language.code,
-              resource_curriculum: rc,
-              paragraph: problem_lang.paragraph
-            )
-        end
-    end
-  end
-
-  swagger_path :get_problem_all_languages do
     get("/api/resource/problem/{problem_id}/{curriculum_id}")
     summary("Fetch a problem in all languages")
 
     description(
-      "All-languages variant of the problem endpoint. Returns the problem with every " <>
-        "available language in `lang_versions`, so the frontend can filter by language " <>
-        "client-side. Top-level `meta_data`/`lang_code` are null since no single language " <>
-        "is requested. `curriculum_id` is optional and deprecated (issue #651): each " <>
-        "problem belongs to a single curriculum, so `/api/resource/problem/{problem_id}` " <>
-        "returns the same result. The path segment is kept for backward compatibility."
+      "Returns the problem with every available language in `lang_versions`; callers " <>
+        "filter by language themselves. There is no top-level `meta_data`/`lang_code`. " <>
+        "`curriculum_id` is optional and deprecated (issue #651): each problem belongs to " <>
+        "a single curriculum, so `/api/resource/problem/{problem_id}` returns the same " <>
+        "result. The path segment is kept for backward compatibility."
     )
 
     parameters do
@@ -1770,23 +1522,22 @@ defmodule DbserviceWeb.ResourceController do
   @doc """
   Get a specific problem in all languages by resource ID.
 
-  Unlike `get_problem/2`, this does not take a lang_code: the response carries
-  every language in `lang_versions` and leaves the top-level single-language
-  fields (`meta_data`, `lang_code`, `paragraph`) empty.
+  The response carries every language in `lang_versions`; there is no
+  single-language `meta_data`/`lang_code` at the top level (issue #679).
 
   `curriculum_id` is optional and deprecated (issue #651): each problem belongs
   to a single curriculum, so it is only used to pick which curriculum's fields
   to surface and falls back to the problem's single row when omitted.
   """
-  def get_problem_all_languages(conn, %{"problem_id" => res_id, "curriculum_id" => curriculum_id}) do
-    render_problem_all_languages(conn, res_id, curriculum_id)
+  def get_problem(conn, %{"problem_id" => res_id, "curriculum_id" => curriculum_id}) do
+    render_problem(conn, res_id, curriculum_id)
   end
 
-  def get_problem_all_languages(conn, %{"problem_id" => res_id}) do
-    render_problem_all_languages(conn, res_id, nil)
+  def get_problem(conn, %{"problem_id" => res_id}) do
+    render_problem(conn, res_id, nil)
   end
 
-  defp render_problem_all_languages(conn, res_id, curriculum_id) do
+  defp render_problem(conn, res_id, curriculum_id) do
     query =
       from(r in Resource,
         where: r.id == ^res_id and r.type == "problem",
@@ -1809,8 +1560,6 @@ defmodule DbserviceWeb.ResourceController do
           rc ->
             render(conn, "problem_lang.json",
               resource: resource,
-              meta_data: nil,
-              lang_code: nil,
               resource_curriculum: rc,
               paragraph: paragraph_for_all_languages(resource)
             )
@@ -1831,8 +1580,8 @@ defmodule DbserviceWeb.ResourceController do
   defp curriculum_not_found_message(nil), do: "No curriculum mapping found for this problem"
   defp curriculum_not_found_message(_), do: "No resource found for given curriculum_id"
 
-  # For the all-languages variant we still surface the comprehension paragraph
-  # even though no single language is requested. The passage is shared across a
+  # The comprehension paragraph is surfaced even though no single language is
+  # requested. The passage is shared across a
   # comprehension problem's language versions, so any loaded problem_lang row's
   # paragraph works — pick the first one that has one.
   defp paragraph_for_all_languages(%Resource{problem_language: problem_languages})
@@ -1856,15 +1605,11 @@ defmodule DbserviceWeb.ResourceController do
 
       query(:string, "subtype", "Resource subtype", required: false)
 
-      query(:string, "lang_code", "Language code for the problem (e.g., 'en', 'hi')",
-        required: false
-      )
-
       query(:integer, "limit", "Number of results per page", required: false)
 
       query(:integer, "offset", "Number of results to skip", required: false)
 
-      query(:string, "sort_by", "Field to sort by (e.g., 'subtype', 'text')", required: false)
+      query(:string, "sort_by", "Field to sort by: 'code' or 'subtype'", required: false)
 
       query(:string, "sort_order", "Sort order: 'asc' or 'desc'", required: false)
 
@@ -1884,23 +1629,16 @@ defmodule DbserviceWeb.ResourceController do
       |> Map.put_new("limit", 10)
       |> Map.put_new("offset", 0)
 
-    # With a lang_code, results are one row per problem in that language. Without
-    # it, the same problem can match on several languages, so use the deduped
-    # all-languages search (one entry per problem, all languages in lang_versions).
-    {total_count, problems} =
-      if lang_code_present?(params) do
-        {Resources.count_problems(params), Resources.search_problems(params)}
-      else
-        {Resources.count_problems_all_langs(params), Resources.search_problems_all_langs(params)}
-      end
+    # One entry per problem with every language in lang_versions; a problem that
+    # matches in several languages is still listed once. lang_code is not a
+    # filter any more (issue #679): callers filter by language themselves.
+    total_count = Resources.count_problems(params)
+    problems = Resources.search_problems(params)
 
     conn
     |> put_resp_header("x-total-count", Integer.to_string(total_count))
     |> render("problems.json", problems: problems)
   end
-
-  defp lang_code_present?(%{"lang_code" => code}) when is_binary(code) and code != "", do: true
-  defp lang_code_present?(_), do: false
 
   swagger_path :similar_search do
     post("/api/problems/similar-search")

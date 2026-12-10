@@ -96,22 +96,45 @@ defmodule Dbservice.ResourcesLangVersionsTest do
       assert row.meta_data == %{"text" => "en updated"}
     end
 
-    test "old flat lang_code + meta_data format keeps working" do
+    test "rejects the old flat lang_code + meta_data format before writing anything" do
       en = language_fixture("ofe", "Old Flat EN")
       hi = language_fixture("ofh", "Old Flat HI")
-      problem = problem_fixture()
+      problem = problem_fixture(%{"code" => "OLD-FLAT"})
       problem_language_fixture(problem, en, %{"text" => "en"})
       problem_language_fixture(problem, hi, %{"text" => "hi"})
 
-      {:ok, _} =
-        Resources.update_resource_and_associations(problem, %{
-          "lang_code" => "ofe",
-          "meta_data" => %{"text" => "en updated"}
-        })
+      for params <- [
+            %{"lang_code" => "ofe", "meta_data" => %{"text" => "en updated"}},
+            %{"meta_data" => %{"text" => "en updated"}}
+          ] do
+        assert {:error, message} =
+                 Resources.update_resource_and_associations(
+                   problem,
+                   Map.put(params, "code", "CHANGED")
+                 )
 
-      # Only the addressed language changes; nothing is deleted on the old path
+        assert message =~ "lang_versions is required"
+      end
+
+      assert Resources.get_resource!(problem.id).code == "OLD-FLAT"
       rows = problem_lang_rows(problem.id)
-      assert Enum.map(rows, & &1.meta_data) == [%{"text" => "en updated"}, %{"text" => "hi"}]
+      assert Enum.map(rows, & &1.meta_data) == [%{"text" => "en"}, %{"text" => "hi"}]
+    end
+
+    test "an update that does not touch content needs no lang_versions" do
+      en = language_fixture("ofs", "Status Only EN")
+      problem = problem_fixture()
+      problem_language_fixture(problem, en, %{"text" => "en"})
+
+      # The CMS archive call sends a stray lang_code; it is ignored.
+      assert {:ok, updated} =
+               Resources.update_resource_and_associations(problem, %{
+                 "is_active" => false,
+                 "lang_code" => "ofs"
+               })
+
+      refute updated.is_active
+      assert [%{meta_data: %{"text" => "en"}}] = problem_lang_rows(problem.id)
     end
 
     test "a new language of a comprehension problem joins the shared paragraph" do

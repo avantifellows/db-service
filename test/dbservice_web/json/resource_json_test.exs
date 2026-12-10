@@ -27,14 +27,14 @@ defmodule DbserviceWeb.ResourceJSONTest do
   end
 
   describe "problems/1" do
-    test "renders top-level meta_data for the requested language plus all lang_versions" do
+    test "renders every language in lang_versions and no top-level meta_data/lang_id" do
       en = language_fixture("zje", "JSON EN")
       hi = language_fixture("zjh", "JSON HI")
       problem = problem_fixture()
 
       en_meta = %{"text" => "What is 2+2?"}
       hi_meta = %{"text" => "2+2 क्या है?"}
-      en_problem_lang = problem_language_fixture(problem, en, en_meta)
+      problem_language_fixture(problem, en, en_meta)
       problem_language_fixture(problem, hi, hi_meta)
 
       [rendered] =
@@ -44,15 +44,15 @@ defmodule DbserviceWeb.ResourceJSONTest do
               resource: problem,
               resource_curriculums: [],
               requested_curriculum_id: nil,
-              problem_lang: en_problem_lang
+              problem_lang: %{}
             }
           ]
         })
 
-      # Old shape stays intact for the currently deployed frontend
-      assert rendered.meta_data == en_meta
+      refute Map.has_key?(rendered, :meta_data)
+      refute Map.has_key?(rendered, :lang_id)
+      refute Map.has_key?(rendered, :lang_code)
 
-      # New shape carries every available language
       assert rendered.lang_versions == [
                %{lang_code: "zje", meta_data: en_meta},
                %{lang_code: "zjh", meta_data: hi_meta}
@@ -90,7 +90,7 @@ defmodule DbserviceWeb.ResourceJSONTest do
   end
 
   describe "problem_lang/1" do
-    test "renders top-level meta_data for the requested language plus all lang_versions" do
+    test "renders every language in lang_versions and no top-level meta_data/lang_code" do
       en = language_fixture("zke", "JSON Lang EN")
       hi = language_fixture("zkh", "JSON Lang HI")
       problem = problem_fixture()
@@ -103,8 +103,6 @@ defmodule DbserviceWeb.ResourceJSONTest do
       rendered =
         ResourceJSON.problem_lang(%{
           resource: problem,
-          meta_data: en_meta,
-          lang_code: "zke",
           resource_curriculum: %{
             curriculum_id: 1,
             grade_id: 1,
@@ -113,8 +111,8 @@ defmodule DbserviceWeb.ResourceJSONTest do
           }
         })
 
-      assert rendered.meta_data == en_meta
-      assert rendered.lang_code == "zke"
+      refute Map.has_key?(rendered, :meta_data)
+      refute Map.has_key?(rendered, :lang_code)
 
       assert rendered.lang_versions == [
                %{lang_code: "zke", meta_data: en_meta},

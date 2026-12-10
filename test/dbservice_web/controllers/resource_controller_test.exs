@@ -49,8 +49,10 @@ defmodule DbserviceWeb.ResourceControllerTest do
       assert second.meta_data == %{"text" => "2+2 क्या है?"}
     end
 
-    test "old flat lang_code + meta_data format keeps working", %{conn: conn} do
-      en = language_fixture("rco", "Resource Create Old")
+    test "rejects the old flat lang_code + meta_data format and creates nothing",
+         %{conn: conn} do
+      language_fixture("rco", "Resource Create Old")
+      before_count = Repo.aggregate(Resource, :count)
 
       conn =
         post(conn, ~p"/api/resource", %{
@@ -61,14 +63,31 @@ defmodule DbserviceWeb.ResourceControllerTest do
           "meta_data" => %{"text" => "Old format"}
         })
 
-      assert %{"id" => id} = json_response(conn, 201)
-
-      assert [row] = problem_lang_rows(id)
-      assert row.lang_id == en.id
-      assert row.meta_data == %{"text" => "Old format"}
+      assert %{"error" => error} = json_response(conn, 422)
+      assert error =~ "lang_versions is required"
+      assert Repo.aggregate(Resource, :count) == before_count
     end
 
-    test "lang_versions takes precedence over flat lang_code + meta_data", %{conn: conn} do
+    test "rejects a problem with no lang_versions at all", %{conn: conn} do
+      before_count = Repo.aggregate(Resource, :count)
+
+      for lang_versions <- [nil, []] do
+        conn =
+          post(conn, ~p"/api/resource", %{
+            "type" => "problem",
+            "subtype" => "mcq_single_answer",
+            "type_params" => %{},
+            "lang_versions" => lang_versions
+          })
+
+        assert %{"error" => error} = json_response(conn, 422)
+        assert error =~ "lang_versions is required"
+      end
+
+      assert Repo.aggregate(Resource, :count) == before_count
+    end
+
+    test "a top-level meta_data next to lang_versions is ignored", %{conn: conn} do
       language_fixture("rcp", "Resource Create Precedence")
 
       conn =
@@ -175,14 +194,18 @@ defmodule DbserviceWeb.ResourceControllerTest do
       assert is_integer(row1.paragraph_id)
     end
 
-    test "old flat format entries keep working and unknown languages fail per index",
-         %{conn: conn} do
+    test "old flat format entries and unknown languages fail per index", %{conn: conn} do
       language_fixture("rcz", "Resource Batch Old")
 
       conn =
         post(conn, ~p"/api/resources/problems/batch", %{
           "paragraph" => "Shared passage.",
           "problems" => [
+            %{
+              "subtype" => "comprehension",
+              "type_params" => %{},
+              "lang_versions" => [%{"lang_code" => "rcz", "meta_data" => %{"text" => "New Q"}}]
+            },
             %{
               "subtype" => "comprehension",
               "type_params" => %{},
@@ -199,12 +222,14 @@ defmodule DbserviceWeb.ResourceControllerTest do
           ]
         })
 
-      assert %{"created" => [c1], "failed" => [failure]} = json_response(conn, 200)
+      assert %{"created" => [c1], "failed" => [old_format, unknown]} = json_response(conn, 200)
 
       [row1] = problem_lang_rows(c1["id"])
-      assert row1.meta_data == %{"text" => "Old Q"}
-      assert failure["index"] == 1
-      assert failure["error"] =~ "nope"
+      assert row1.meta_data == %{"text" => "New Q"}
+      assert old_format["index"] == 1
+      assert old_format["error"] =~ "lang_versions is required"
+      assert unknown["index"] == 2
+      assert unknown["error"] =~ "nope"
     end
   end
 end

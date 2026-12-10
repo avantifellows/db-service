@@ -1,6 +1,5 @@
 defmodule DbserviceWeb.ResourceJSON do
   alias DbserviceWeb.ConceptJSON
-  alias Dbservice.Resources.Paragraph
   alias Dbservice.Resources.ResourceChapter
   alias Dbservice.Concepts
   alias Dbservice.Paragraphs
@@ -173,7 +172,6 @@ defmodule DbserviceWeb.ResourceJSON do
     resource = problem.resource
     resource_curriculums = Map.get(problem, :resource_curriculums, [])
     requested_curriculum_id = Map.get(problem, :requested_curriculum_id)
-    problem_lang = Map.get(problem, :problem_lang, %{})
 
     # Every topic the problem is mapped to, from the batched map keyed by
     # resource id (see problems/1 and index/1) to avoid an N+1 query. Read from
@@ -257,17 +255,15 @@ defmodule DbserviceWeb.ResourceJSON do
       })
 
     # lang_versions comes from the batched map (see problems/1 and index/1),
-    # keyed by resource id, to avoid an N+1 query per problem.
+    # keyed by resource id, to avoid an N+1 query per problem. It is the only
+    # place problem content is returned: the old single-language top-level
+    # meta_data/lang_id were dropped in issue #679.
     lang_versions = Map.get(lang_versions_by_res_id, resource.id, [])
+    paragraph = Map.get(paragraphs_by_res_id, resource.id)
 
-    # Add problem language data. Top-level meta_data keeps the currently
-    # requested language for backward compatibility (see issue #610);
-    # lang_versions carries every available language for the new frontend.
     problem_map =
       Map.merge(resource_with_curriculum, %{
-        meta_data: Map.get(problem_lang, :meta_data, nil),
-        lang_id: Map.get(problem_lang, :lang_id, nil),
-        paragraph_id: Map.get(problem_lang, :paragraph_id, nil),
+        paragraph_id: paragraph && paragraph.id,
         lang_versions: lang_versions
       })
 
@@ -282,30 +278,10 @@ defmodule DbserviceWeb.ResourceJSON do
 
     problem_map
     |> Map.put(:concepts, concepts)
-    |> Paragraphs.maybe_put_paragraph(
-      resource,
-      resolve_paragraph(problem_lang, paragraphs_by_res_id, resource.id)
-    )
+    |> Paragraphs.maybe_put_paragraph(resource, paragraph)
   end
 
-  # The single-language path preloads the paragraph onto problem_lang; the
-  # all-languages listings carry no problem_lang row, so fall back to the
-  # batched paragraph map keyed by resource id (issue #664).
-  defp resolve_paragraph(problem_lang, paragraphs_by_res_id, res_id) do
-    case Map.get(problem_lang, :paragraph) do
-      %Paragraph{} = paragraph -> paragraph
-      _ -> Map.get(paragraphs_by_res_id, res_id)
-    end
-  end
-
-  def problem_lang(
-        %{
-          resource: resource,
-          meta_data: meta_data,
-          lang_code: lang_code,
-          resource_curriculum: rc
-        } = assigns
-      ) do
+  def problem_lang(%{resource: resource, resource_curriculum: rc} = assigns) do
     base = render(resource)
 
     # Fetch concept information
@@ -322,11 +298,8 @@ defmodule DbserviceWeb.ResourceJSON do
     # top-level fields (merged below from the resolved resource_curriculum), so
     # the curriculum_grades list is redundant here.
     |> Map.delete(:curriculum_grades)
-    # Top-level meta_data/lang_code keep the requested language for backward
-    # compatibility (see issue #610); lang_versions (added by render/1 for
-    # problems) carries every available language for the new frontend.
-    |> Map.put(:meta_data, meta_data)
-    |> Map.put(:lang_code, lang_code)
+    # Problem content is only in lang_versions (added by render/1 for problems);
+    # there is no single-language meta_data/lang_code here (issue #679).
     |> Map.merge(%{
       curriculum_id: rc.curriculum_id,
       grade_id: rc.grade_id,

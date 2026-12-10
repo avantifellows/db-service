@@ -259,27 +259,21 @@ defmodule DbserviceWeb.Router do
       :lms_update_with_enrollments
     )
 
+    # Returns the problem with every language in lang_versions; callers filter
+    # by language themselves (issue #679 dropped the old /:lang_code/ segment).
     get(
-      "/resource/problem/:problem_id/:lang_code/:curriculum_id",
+      "/resource/problem/:problem_id/:curriculum_id",
       ResourceController,
       :get_problem
     )
 
-    # All-languages variant (no lang_code): returns the problem with every
-    # language in lang_versions so the frontend can filter client-side.
-    get(
-      "/resource/problem/:problem_id/:curriculum_id",
-      ResourceController,
-      :get_problem_all_languages
-    )
-
-    # Same all-languages variant without the curriculum_id path segment. Each
+    # Same, without the curriculum_id path segment. Each
     # problem belongs to a single curriculum, so it need not be specified
     # (issue #651); kept alongside the /:curriculum_id route for backward compat.
     get(
       "/resource/problem/:problem_id",
       ResourceController,
-      :get_problem_all_languages
+      :get_problem
     )
 
     resources("/cms-status", CmsStatusController, except: [:new, :edit])
