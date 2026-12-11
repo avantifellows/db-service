@@ -18,6 +18,7 @@ defmodule Dbservice.HolisticMentorshipPhaseSchemaTest do
       "inserted_at",
       "phase_plan_id",
       "position",
+      "replaces_phase_id",
       "revision",
       "state",
       "title",
@@ -72,6 +73,7 @@ defmodule Dbservice.HolisticMentorshipPhaseSchemaTest do
       "inserted_at" => "timestamp without time zone",
       "phase_plan_id" => "bigint",
       "position" => "integer",
+      "replaces_phase_id" => "bigint",
       "revision" => "integer",
       "state" => "character varying",
       "title" => "character varying",
@@ -112,7 +114,10 @@ defmodule Dbservice.HolisticMentorshipPhaseSchemaTest do
   @expected_checks %{
     "holistic_mentorship_phase_plans" => [],
     "holistic_mentorship_phases" => [
+      "hm_phases_locked_not_replacement_check",
+      "hm_phases_not_self_replacement_check",
       "hm_phases_position_check",
+      "hm_phases_replacement_draft_link_check",
       "hm_phases_revision_check",
       "hm_phases_state_check"
     ],
@@ -138,7 +143,8 @@ defmodule Dbservice.HolisticMentorshipPhaseSchemaTest do
     test "uses deferred Question-cardinality constraint triggers" do
       assert trigger_properties("holistic_mentorship_phases") == [
                {"hm_phases_grade_check", false, false},
-               {"hm_phases_question_count", true, true}
+               {"hm_phases_question_count", true, true},
+               {"hm_phases_replacement_scope_check", false, false}
              ]
 
       assert trigger_properties("holistic_mentorship_phase_questions") == [
@@ -155,7 +161,8 @@ defmodule Dbservice.HolisticMentorshipPhaseSchemaTest do
       assert foreign_keys("holistic_mentorship_phases") == [
                {"frozen_by_user_id", "user", "NO ACTION"},
                {"grade_id", "grade", "NO ACTION"},
-               {"phase_plan_id", "holistic_mentorship_phase_plans", "NO ACTION"}
+               {"phase_plan_id", "holistic_mentorship_phase_plans", "NO ACTION"},
+               {"replaces_phase_id", "holistic_mentorship_phases", "NO ACTION"}
              ]
 
       assert foreign_keys("holistic_mentorship_phase_questions") == [
@@ -217,6 +224,7 @@ defmodule Dbservice.HolisticMentorshipPhaseSchemaTest do
                "hm_phases_grade_idx",
                "hm_phases_plan_grade_state_position_idx",
                "hm_phases_plan_position_unique",
+               "hm_phases_replaces_phase_unique",
                "holistic_mentorship_phases_pkey"
              ]
 
@@ -519,6 +527,410 @@ defmodule Dbservice.HolisticMentorshipPhaseSchemaTest do
         Repo.query("DELETE FROM holistic_mentorship_phase_plans WHERE id = $1", [plan_id])
       end)
     end
+
+    test "accepts replacement_draft and archived Phase states and rejects unknown states" do
+      %{plan_id: plan_id, grade_11_id: grade_11_id} = insert_scope()
+      original_phase_id = insert_phase(plan_id, grade_11_id, 1, "open")
+
+      replacement_phase_id =
+        insert_phase(plan_id, grade_11_id, 2, "replacement_draft", original_phase_id)
+
+      archived_phase_id = insert_phase(plan_id, grade_11_id, 3, "archived")
+
+      Repo.query!(
+        """
+        INSERT INTO holistic_mentorship_phase_questions (phase_id, text, position)
+        VALUES ($1, 'Q1', 1), ($2, 'Q2', 1), ($3, 'Q3', 1)
+        """,
+        [original_phase_id, replacement_phase_id, archived_phase_id]
+      )
+
+      assert Repo.query!(
+               """
+               SELECT id, state, replaces_phase_id
+               FROM holistic_mentorship_phases
+               WHERE id IN ($1, $2, $3)
+               ORDER BY position
+               """,
+               [original_phase_id, replacement_phase_id, archived_phase_id]
+             ).rows == [
+               [original_phase_id, "open", nil],
+               [replacement_phase_id, "replacement_draft", original_phase_id],
+               [archived_phase_id, "archived", nil]
+             ]
+
+      # Transitioning original -> archived and replacement_draft -> open succeeds
+      Repo.query!(
+        "UPDATE holistic_mentorship_phases SET state = 'archived' WHERE id = $1",
+        [original_phase_id]
+      )
+
+      Repo.query!(
+        "UPDATE holistic_mentorship_phases SET state = 'open' WHERE id = $1",
+        [replacement_phase_id]
+      )
+
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            """
+            INSERT INTO holistic_mentorship_phases
+              (phase_plan_id, grade_id, title, position, state, guidance_markdown, revision)
+            VALUES ($1, $2, 'Unknown state', 4, 'superseded', 'Guidance', 1)
+            """,
+            [plan_id, grade_11_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_state_check"
+      )
+    end
+
+    test "accepts exactly the six allowed Phase state transition pairs and refuses invalid pairs" do
+      %{plan_id: plan_id, grade_11_id: grade_11_id} = insert_scope()
+      phase_id = insert_phase(plan_id, grade_11_id, 1, "locked")
+      actor = Dbservice.UsersFixtures.user_fixture(%{email: "hm-replace-actor@test.local"})
+
+      Repo.query!(
+        "INSERT INTO holistic_mentorship_phase_questions (phase_id, text, position) VALUES ($1, 'Question', 1)",
+        [phase_id]
+      )
+
+      allowed_pairs = [
+        {"locked", "open"},
+        {"open", "locked"},
+        {"open", "archived"},
+        {"replacement_draft", "open"},
+        {"open", "replacement_draft"},
+        {"archived", "open"}
+      ]
+
+      for {{from_state, to_state}, idx} <- Enum.with_index(allowed_pairs) do
+        occurred_at = DateTime.add(~U[2026-12-07 09:00:00Z], idx * 60, :second)
+
+        Repo.query!(
+          """
+          INSERT INTO holistic_mentorship_phase_state_transitions
+            (phase_id, from_state, to_state, actor_user_id, actor_email, occurred_at)
+          VALUES ($1, $2, $3, $4, $5, $6)
+          """,
+          [phase_id, from_state, to_state, actor.id, actor.email, occurred_at]
+        )
+      end
+
+      assert Repo.query!(
+               """
+               SELECT from_state, to_state
+               FROM holistic_mentorship_phase_state_transitions
+               WHERE phase_id = $1
+               ORDER BY occurred_at, id
+               """,
+               [phase_id]
+             ).rows ==
+               Enum.map(allowed_pairs, fn {from_state, to_state} -> [from_state, to_state] end)
+
+      disallowed_pairs = [
+        {"archived", "locked"},
+        {"replacement_draft", "locked"},
+        {"locked", "archived"},
+        {"locked", "replacement_draft"},
+        {"replacement_draft", "archived"},
+        {"archived", "replacement_draft"},
+        {"archived", "archived"},
+        {"replacement_draft", "replacement_draft"}
+      ]
+
+      for {from_state, to_state} <- disallowed_pairs do
+        assert_constraint_violation(
+          fn ->
+            Repo.query(
+              """
+              INSERT INTO holistic_mentorship_phase_state_transitions
+                (phase_id, from_state, to_state, actor_user_id, actor_email, occurred_at)
+              VALUES ($1, $2, $3, $4, $5, now())
+              """,
+              [phase_id, from_state, to_state, actor.id, actor.email]
+            )
+          end,
+          :check_violation,
+          "hm_phase_state_transitions_states_check"
+        )
+      end
+    end
+
+    test "enforces replacement link, state, uniqueness, and self-replacement constraints" do
+      %{plan_id: plan_id, grade_11_id: grade_11_id} = insert_scope()
+      original_phase_id = insert_phase(plan_id, grade_11_id, 1, "open")
+      locked_phase_id = insert_phase(plan_id, grade_11_id, 2, "locked")
+      standalone_phase_id = insert_phase(plan_id, grade_11_id, 5, "open")
+
+      Repo.query!(
+        """
+        INSERT INTO holistic_mentorship_phase_questions (phase_id, text, position)
+        VALUES ($1, 'Original?', 1), ($2, 'Locked?', 1), ($3, 'Standalone?', 1)
+        """,
+        [original_phase_id, locked_phase_id, standalone_phase_id]
+      )
+
+      # replacement_draft without replaces_phase_id is refused
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            """
+            INSERT INTO holistic_mentorship_phases
+              (phase_plan_id, grade_id, title, position, state, guidance_markdown, revision, replaces_phase_id)
+            VALUES ($1, $2, 'Unlinked draft', 3, 'replacement_draft', 'Guidance', 1, NULL)
+            """,
+            [plan_id, grade_11_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_draft_link_check"
+      )
+
+      # locked Phase with replaces_phase_id is refused on INSERT
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            """
+            INSERT INTO holistic_mentorship_phases
+              (phase_plan_id, grade_id, title, position, state, guidance_markdown, revision, replaces_phase_id)
+            VALUES ($1, $2, 'Locked replacement', 3, 'locked', 'Guidance', 1, $3)
+            """,
+            [plan_id, grade_11_id, original_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_locked_not_replacement_check"
+      )
+
+      # locked Phase with replaces_phase_id is refused on UPDATE
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET replaces_phase_id = $1 WHERE id = $2",
+            [original_phase_id, locked_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_locked_not_replacement_check"
+      )
+
+      # Valid replacement_draft linked to original_phase_id
+      replacement_phase_id =
+        insert_phase(plan_id, grade_11_id, 3, "replacement_draft", original_phase_id)
+
+      Repo.query!(
+        "INSERT INTO holistic_mentorship_phase_questions (phase_id, text, position) VALUES ($1, 'Replacement?', 1)",
+        [replacement_phase_id]
+      )
+
+      # Clearing replaces_phase_id on a replacement_draft is refused
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET replaces_phase_id = NULL WHERE id = $1",
+            [replacement_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_draft_link_check"
+      )
+
+      # Updating a replacement Phase to locked is refused
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET state = 'locked' WHERE id = $1",
+            [replacement_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_locked_not_replacement_check"
+      )
+
+      # A second Phase pointing at the same replaces_phase_id is refused
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            """
+            INSERT INTO holistic_mentorship_phases
+              (phase_plan_id, grade_id, title, position, state, guidance_markdown, revision, replaces_phase_id)
+            VALUES ($1, $2, 'Second replacement', 4, 'replacement_draft', 'Guidance', 1, $3)
+            """,
+            [plan_id, grade_11_id, original_phase_id]
+          )
+        end,
+        :unique_violation,
+        "hm_phases_replaces_phase_unique"
+      )
+
+      # A Phase replacing itself is refused (using a target with no other replacement)
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET replaces_phase_id = id WHERE id = $1",
+            [standalone_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_not_self_replacement_check"
+      )
+
+      # Deleting a Phase that is referenced by replaces_phase_id is refused (NO ACTION FK)
+      assert_constraint_violation(
+        fn ->
+          Repo.query!("DELETE FROM holistic_mentorship_phase_questions WHERE phase_id = $1", [
+            original_phase_id
+          ])
+
+          Repo.query("DELETE FROM holistic_mentorship_phases WHERE id = $1", [original_phase_id])
+        end,
+        :foreign_key_violation,
+        "holistic_mentorship_phases_replaces_phase_id_fkey"
+      )
+    end
+
+    test "enforces same Phase Plan and Grade scope for replacements in both directions" do
+      %{plan_id: plan_1_id, program_id: program_id, grade_11_id: grade_11_id} = insert_scope()
+
+      [[grade_12_id]] =
+        Repo.query!(
+          "INSERT INTO grade (number, inserted_at, updated_at) VALUES (12, now(), now()) RETURNING id"
+        ).rows
+
+      [[plan_2_id]] =
+        Repo.query!(
+          """
+          INSERT INTO holistic_mentorship_phase_plans (program_id, academic_year)
+          VALUES ($1, '2027-2028')
+          RETURNING id
+          """,
+          [program_id]
+        ).rows
+
+      original_phase_id = insert_phase(plan_1_id, grade_11_id, 1, "open")
+      other_grade_phase_id = insert_phase(plan_1_id, grade_12_id, 2, "open")
+      other_plan_phase_id = insert_phase(plan_2_id, grade_11_id, 10, "open")
+
+      Repo.query!(
+        """
+        INSERT INTO holistic_mentorship_phase_questions (phase_id, text, position)
+        VALUES ($1, 'Q1', 1), ($2, 'Q2', 1), ($3, 'Q3', 1)
+        """,
+        [original_phase_id, other_grade_phase_id, other_plan_phase_id]
+      )
+
+      # Refused on INSERT: same Plan, different Grade
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            """
+            INSERT INTO holistic_mentorship_phases
+              (phase_plan_id, grade_id, title, position, state, guidance_markdown, revision, replaces_phase_id)
+            VALUES ($1, $2, 'Wrong grade replacement', 3, 'replacement_draft', 'Guidance', 1, $3)
+            """,
+            [plan_1_id, grade_12_id, original_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_scope_check"
+      )
+
+      # Refused on INSERT: different Plan, same Grade
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            """
+            INSERT INTO holistic_mentorship_phases
+              (phase_plan_id, grade_id, title, position, state, guidance_markdown, revision, replaces_phase_id)
+            VALUES ($1, $2, 'Wrong plan replacement', 11, 'replacement_draft', 'Guidance', 1, $3)
+            """,
+            [plan_2_id, grade_11_id, original_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_scope_check"
+      )
+
+      # Refused on UPDATE of replaces_phase_id: different Grade or different Plan
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET replaces_phase_id = $1 WHERE id = $2",
+            [original_phase_id, other_grade_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_scope_check"
+      )
+
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET replaces_phase_id = $1 WHERE id = $2",
+            [original_phase_id, other_plan_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_scope_check"
+      )
+
+      # Valid replacement in the same Plan and Grade
+      replacement_phase_id =
+        insert_phase(plan_1_id, grade_11_id, 3, "replacement_draft", original_phase_id)
+
+      Repo.query!(
+        "INSERT INTO holistic_mentorship_phase_questions (phase_id, text, position) VALUES ($1, 'Q4', 1)",
+        [replacement_phase_id]
+      )
+
+      # Refused afterwards: changing Grade or Plan of the replacement Phase
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET grade_id = $1 WHERE id = $2",
+            [grade_12_id, replacement_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_scope_check"
+      )
+
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET phase_plan_id = $1 WHERE id = $2",
+            [plan_2_id, replacement_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_scope_check"
+      )
+
+      # Refused afterwards: changing Grade or Plan of the replaced (original) Phase
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET grade_id = $1 WHERE id = $2",
+            [grade_12_id, original_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_scope_check"
+      )
+
+      assert_constraint_violation(
+        fn ->
+          Repo.query(
+            "UPDATE holistic_mentorship_phases SET phase_plan_id = $1 WHERE id = $2",
+            [plan_2_id, original_phase_id]
+          )
+        end,
+        :check_violation,
+        "hm_phases_replacement_scope_check"
+      )
+    end
   end
 
   defp column_names(table) do
@@ -659,16 +1071,16 @@ defmodule Dbservice.HolisticMentorshipPhaseSchemaTest do
     })
   end
 
-  defp insert_phase(plan_id, grade_id, position, state \\ "open") do
+  defp insert_phase(plan_id, grade_id, position, state \\ "open", replaces_phase_id \\ nil) do
     [[id]] =
       Repo.query!(
         """
         INSERT INTO holistic_mentorship_phases
-          (phase_plan_id, grade_id, title, position, state, guidance_markdown, revision)
-        VALUES ($1, $2, 'Check-in', $3, $4, '## Guidance', 1)
+          (phase_plan_id, grade_id, title, position, state, guidance_markdown, revision, replaces_phase_id)
+        VALUES ($1, $2, 'Check-in', $3, $4, '## Guidance', 1, $5)
         RETURNING id
         """,
-        [plan_id, grade_id, position, state]
+        [plan_id, grade_id, position, state, replaces_phase_id]
       ).rows
 
     id
@@ -683,6 +1095,19 @@ defmodule Dbservice.HolisticMentorshipPhaseSchemaTest do
 
     assert {:error, %Postgrex.Error{postgres: %{code: code}}} = result
     assert code in [:check_violation, :foreign_key_violation, :raise_exception, :unique_violation]
+  end
+
+  defp assert_constraint_violation(query, expected_code, expected_constraint) do
+    {:error, result} =
+      Repo.transaction(
+        fn -> Repo.rollback(query.()) end,
+        mode: :savepoint
+      )
+
+    assert {:error,
+            %Postgrex.Error{
+              postgres: %{code: ^expected_code, constraint: ^expected_constraint}
+            }} = result
   end
 
   defp insert_committed_canonical_scope(label \\ "HM cardinality") do
