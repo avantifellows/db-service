@@ -2,8 +2,9 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
   @moduledoc """
   A problem belongs to exactly one chapter but may be mapped to any number of
   topics, including topics from other chapters (issue #784). `topic_ids` is the
-  full desired set on write and every mapped topic on read; the singular
-  `topic_id` stays accepted and populated for the currently deployed CMS.
+  full desired set on write and every mapped topic on read. Problems no longer
+  take or return the singular `topic_id` (issue #855); other resource types
+  (videos, documents, ...) still do.
   """
   use DbserviceWeb.ConnCase
 
@@ -35,6 +36,17 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
     resource
   end
 
+  defp video_fixture do
+    {:ok, resource} =
+      Resources.create_resource(%{"type" => "video", "type_params" => unique_video_params()})
+
+    resource
+  end
+
+  defp unique_video_params do
+    %{"src_link" => "https://example.com/v/#{System.unique_integer([:positive])}"}
+  end
+
   defp map_topics(resource, topics) do
     Enum.each(topics, fn topic ->
       {:ok, _} =
@@ -57,7 +69,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
 
       body = json_response(conn, 201)
       assert body["topic_ids"] == []
-      assert body["topic_id"] == nil
+      refute Map.has_key?(body, "topic_id")
       assert mapped_topic_ids(body["id"]) == []
     end
 
@@ -73,7 +85,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
 
       body = json_response(conn, 201)
       assert body["topic_ids"] == [topic.id]
-      assert body["topic_id"] == topic.id
+      refute Map.has_key?(body, "topic_id")
     end
 
     test "creates one mapping per topic for several topics", %{conn: conn} do
@@ -114,7 +126,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
       assert body["chapter_id"] == own_chapter.id
     end
 
-    test "still accepts the legacy singular topic_id", %{conn: conn} do
+    test "ignores a singular topic_id", %{conn: conn} do
       topic = topic_fixture(chapter_fixture())
 
       conn =
@@ -125,8 +137,8 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
         })
 
       body = json_response(conn, 201)
-      assert body["topic_id"] == topic.id
-      assert body["topic_ids"] == [topic.id]
+      assert body["topic_ids"] == []
+      assert mapped_topic_ids(body["id"]) == []
     end
   end
 
@@ -213,7 +225,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
 
       body = json_response(conn, 200)
       assert body["topic_ids"] == []
-      assert body["topic_id"] == nil
+      refute Map.has_key?(body, "topic_id")
       assert mapped_topic_ids(problem.id) == []
     end
 
@@ -245,12 +257,14 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
       assert Enum.sort(body["topic_ids"]) == Enum.sort([own_topic.id, foreign_topic.id])
     end
 
-    # The legacy shape still names one topic, and that topic still has to sit
-    # under the chapter the problem is being moved to.
-    test "still rejects a legacy topic_id outside the given chapter", %{conn: conn} do
+    # A singular topic_id is ignored for problems like any unknown param: it
+    # neither changes the topics nor trips the topic-under-chapter check.
+    test "ignores a singular topic_id, even one outside the given chapter", %{conn: conn} do
       own_chapter = chapter_fixture()
+      kept = topic_fixture(own_chapter)
       foreign_topic = topic_fixture(chapter_fixture())
       problem = problem_fixture()
+      map_topics(problem, [kept])
 
       conn =
         patch(conn, ~p"/api/resource/#{problem.id}", %{
@@ -258,21 +272,10 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
           "topic_id" => foreign_topic.id
         })
 
-      assert json_response(conn, 422)["errors"]["message"] ==
-               "Topic does not belong to the given chapter"
-    end
-
-    test "still replaces the whole set from a legacy topic_id", %{conn: conn} do
-      chapter = chapter_fixture()
-      old_topic = topic_fixture(chapter)
-      new_topic = topic_fixture(chapter)
-      problem = problem_fixture()
-      map_topics(problem, [old_topic])
-
-      conn = patch(conn, ~p"/api/resource/#{problem.id}", %{"topic_id" => new_topic.id})
-
-      assert json_response(conn, 200)["topic_ids"] == [new_topic.id]
-      assert mapped_topic_ids(problem.id) == [new_topic.id]
+      body = json_response(conn, 200)
+      assert body["topic_ids"] == [kept.id]
+      refute Map.has_key?(body, "topic_id")
+      assert mapped_topic_ids(problem.id) == [kept.id]
     end
   end
 
@@ -340,10 +343,31 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
       assert moved["topic_ids"] == [foreign_topic.id]
       assert mapped_topic_ids(problem.id) == [foreign_topic.id]
     end
+
+    test "ignores a singular topic_id for a problem", %{conn: conn} do
+      target_chapter = chapter_fixture()
+      kept = topic_fixture(chapter_fixture())
+      foreign_topic = topic_fixture(chapter_fixture())
+      problem = problem_fixture()
+      map_topics(problem, [kept])
+
+      conn =
+        post(conn, ~p"/api/resources/move", %{
+          "resource_ids" => [problem.id],
+          "chapter_id" => target_chapter.id,
+          "topic_id" => foreign_topic.id
+        })
+
+      [moved] = json_response(conn, 200)
+      assert moved["chapter_id"] == target_chapter.id
+      assert moved["topic_ids"] == [kept.id]
+      refute Map.has_key?(moved, "topic_id")
+      assert mapped_topic_ids(problem.id) == [kept.id]
+    end
   end
 
   describe "response shape" do
-    test "topic_id mirrors the first entry of topic_ids", %{conn: conn} do
+    test "a problem returns topic_ids and no topic_id", %{conn: conn} do
       chapter = chapter_fixture()
       first = topic_fixture(chapter)
       second = topic_fixture(chapter)
@@ -353,7 +377,7 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
       body = conn |> get(~p"/api/resource/#{problem.id}") |> json_response(200)
 
       assert body["topic_ids"] == [first.id, second.id]
-      assert body["topic_id"] == first.id
+      refute Map.has_key?(body, "topic_id")
     end
 
     test "a multi-topic problem is listed once by GET /api/resource", %{conn: conn} do
@@ -377,6 +401,92 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
     end
   end
 
+  # Non-problem resources keep the singular topic_id on read and write (#855).
+  describe "non-problem resources and topic_id" do
+    test "a created video is mapped to the topic_id it was sent", %{conn: conn} do
+      topic = topic_fixture(chapter_fixture())
+
+      conn =
+        post(conn, ~p"/api/resource", %{
+          "type" => "video",
+          "type_params" => unique_video_params(),
+          "topic_id" => topic.id
+        })
+
+      body = json_response(conn, 201)
+      assert body["topic_id"] == topic.id
+      assert body["topic_ids"] == [topic.id]
+      assert mapped_topic_ids(body["id"]) == [topic.id]
+    end
+
+    test "a video returns topic_id as the first entry of topic_ids", %{conn: conn} do
+      topic = topic_fixture(chapter_fixture())
+      video = video_fixture()
+      map_topics(video, [topic])
+
+      body = conn |> get(~p"/api/resource/#{video.id}") |> json_response(200)
+
+      assert body["topic_id"] == topic.id
+      assert body["topic_ids"] == [topic.id]
+    end
+
+    test "a video with no topic returns a nil topic_id", %{conn: conn} do
+      video = video_fixture()
+
+      body = conn |> get(~p"/api/resource/#{video.id}") |> json_response(200)
+
+      assert Map.has_key?(body, "topic_id")
+      assert body["topic_id"] == nil
+    end
+
+    test "PATCH replaces a video's topic from topic_id", %{conn: conn} do
+      chapter = chapter_fixture()
+      old_topic = topic_fixture(chapter)
+      new_topic = topic_fixture(chapter)
+      video = video_fixture()
+      map_topics(video, [old_topic])
+
+      conn = patch(conn, ~p"/api/resource/#{video.id}", %{"topic_id" => new_topic.id})
+
+      assert json_response(conn, 200)["topic_id"] == new_topic.id
+      assert mapped_topic_ids(video.id) == [new_topic.id]
+    end
+
+    test "PATCH rejects a video topic_id outside the given chapter", %{conn: conn} do
+      own_chapter = chapter_fixture()
+      foreign_topic = topic_fixture(chapter_fixture())
+      video = video_fixture()
+
+      conn =
+        patch(conn, ~p"/api/resource/#{video.id}", %{
+          "chapter_id" => own_chapter.id,
+          "topic_id" => foreign_topic.id
+        })
+
+      assert json_response(conn, 422)["errors"]["message"] ==
+               "Topic does not belong to the given chapter"
+    end
+
+    test "move sets a video's topic from topic_id", %{conn: conn} do
+      target_chapter = chapter_fixture()
+      old_topic = topic_fixture(chapter_fixture())
+      new_topic = topic_fixture(target_chapter)
+      video = video_fixture()
+      map_topics(video, [old_topic])
+
+      conn =
+        post(conn, ~p"/api/resources/move", %{
+          "resource_ids" => [video.id],
+          "chapter_id" => target_chapter.id,
+          "topic_id" => new_topic.id
+        })
+
+      [moved] = json_response(conn, 200)
+      assert moved["topic_id"] == new_topic.id
+      assert mapped_topic_ids(video.id) == [new_topic.id]
+    end
+  end
+
   describe "Resources.normalize_topic_ids/1" do
     test "parses, deduplicates and drops unusable entries" do
       assert Resources.normalize_topic_ids([1, "2", 1, nil, "", "x"]) == [1, 2]
@@ -388,9 +498,8 @@ defmodule DbserviceWeb.ResourceMultipleTopicsTest do
   end
 
   describe "a failing sync" do
-    # None of the callers of update_resource_and_associations/2 opens a
-    # transaction, so without one inside the sync the deletes would commit and
-    # the problem would come out of a failed update with fewer topics than it
+    # Without a transaction around the sync the deletes would commit and the
+    # problem would come out of a failed update with fewer topics than it
     # started with.
     test "rolls the deletes back when an insert fails" do
       chapter = chapter_fixture()
