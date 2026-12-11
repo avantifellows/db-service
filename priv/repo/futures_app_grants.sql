@@ -1,6 +1,6 @@
 -- What the futures_app login (Futures, futures.avantifellows.org) may do on
 -- af-db: read and write the five futures_student_* tables made by
--- migrations/20261208090000_create_futures_student_tables.exs, nothing else.
+-- migrations/20261211123843_create_futures_student_tables.exs, nothing else.
 --
 -- Run it as the login that runs migrations, on each database:
 --   * once, after the migration, right after creating the role (below);
