@@ -339,7 +339,7 @@ defmodule DbserviceWeb.ProblemsByChapterTest do
       assert listed["id"] == problem.id
       assert listed["chapter_id"] == ctx.chapter.id
       assert Enum.sort(listed["topic_ids"]) == Enum.sort([own_topic.id, foreign_topic.id])
-      assert listed["topic_id"] in [own_topic.id, foreign_topic.id]
+      refute Map.has_key?(listed, "topic_id")
     end
   end
 

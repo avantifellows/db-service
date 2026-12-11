@@ -51,14 +51,66 @@ defmodule DbserviceWeb.ChapterController do
         required: false,
         name: "subject_id"
       )
+
+      params(
+        :query,
+        :string,
+        "Comma-separated subject ids, e.g. 2,3,4. Returns chapters of any of these subjects. " <>
+          "Cannot be combined with subject_id (400 if both are sent).",
+        required: false,
+        name: "subject_ids"
+      )
     end
 
     response(200, "OK", Schema.ref(:Chapters))
+
+    response(
+      400,
+      "Bad Request: both subject_id and subject_ids were sent, or subject_ids has a non-numeric or blank entry"
+    )
   end
 
   def index(conn, params) do
+    case parse_subject_ids(params) do
+      {:ok, params} ->
+        list_chapters(conn, params)
+
+      {:error, message} ->
+        conn
+        |> put_status(:bad_request)
+        |> json(%{error: message})
+    end
+  end
+
+  defp parse_subject_ids(%{"subject_id" => _, "subject_ids" => _}),
+    do: {:error, "Send either subject_id or subject_ids, not both"}
+
+  defp parse_subject_ids(%{"subject_ids" => value} = params) when is_binary(value) do
+    value
+    |> String.split(",")
+    |> Enum.reduce_while({:ok, []}, fn part, {:ok, acc} ->
+      case Integer.parse(String.trim(part)) do
+        {id, ""} -> {:cont, {:ok, [id | acc]}}
+        _ -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, ids} -> {:ok, Map.put(params, "subject_ids", Enum.reverse(ids))}
+      :error -> {:error, subject_ids_error()}
+    end
+  end
+
+  defp parse_subject_ids(%{"subject_ids" => _}), do: {:error, subject_ids_error()}
+
+  defp parse_subject_ids(params), do: {:ok, params}
+
+  defp subject_ids_error,
+    do: "subject_ids must be a comma-separated list of integer ids, e.g. 2,3,4"
+
+  defp list_chapters(conn, params) do
     base_query =
       from(m in Chapter,
+        as: :chapter,
         order_by: [asc: m.id],
         offset: ^Pagination.offset(params),
         limit: ^Pagination.limit(params)
@@ -67,11 +119,19 @@ defmodule DbserviceWeb.ChapterController do
     query =
       Enum.reduce(params, base_query, fn
         {"curriculum_id", value}, acc ->
+          # Semi-join so a chapter is returned once even if it has more than one
+          # chapter_curriculum row for this curriculum (no unique index on the pair).
           from(u in acc,
-            join: cc in ChapterCurriculum,
-            on: cc.chapter_id == u.id,
-            where: cc.curriculum_id == ^value
+            where:
+              exists(
+                from(cc in ChapterCurriculum,
+                  where: cc.chapter_id == parent_as(:chapter).id and cc.curriculum_id == ^value
+                )
+              )
           )
+
+        {"subject_ids", ids}, acc ->
+          from(u in acc, where: u.subject_id in ^ids)
 
         {key, value}, acc ->
           case String.to_existing_atom(key) do
