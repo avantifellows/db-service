@@ -41,15 +41,37 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     assert_constraint(:check_violation, fn -> insert_photo(scope, %{kind: "visit"}) end)
   end
 
-  test "an event photo must be at its event's school" do
+  test "a photo or event needs a school, a centre, or both" do
     scope = insert_scope()
-    event_id = insert_event!(scope.school_id)
-    other_school_id = insert_school!()
+    centre_id = insert_centre!()
 
-    assert {:ok, _} = insert_photo(scope, %{kind: "event", event_id: event_id})
+    assert_constraint(:check_violation, fn ->
+      insert_photo(%{scope | school_id: nil}, %{
+        kind: "event",
+        event_id: insert_event!(scope.school_id)
+      })
+    end)
 
-    assert_constraint(:foreign_key_violation, fn ->
-      insert_photo(%{scope | school_id: other_school_id}, %{kind: "event", event_id: event_id})
+    assert {:ok, _} =
+             insert_photo(%{scope | school_id: nil}, %{
+               kind: "student_portrait",
+               student_id: scope.student_id,
+               variant: "colour",
+               centre_id: centre_id
+             })
+
+    assert {:ok, _} =
+             insert_photo(scope, %{
+               kind: "student_portrait",
+               student_id: scope.student_id,
+               variant: "bnw",
+               centre_id: centre_id
+             })
+
+    assert_constraint(:check_violation, fn ->
+      Repo.query(
+        "INSERT INTO comms_photo_events (name, created_by_email) VALUES ('Diwali', 'ops@avantifellows.org')"
+      )
     end)
   end
 
@@ -108,9 +130,9 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     Repo.query(
       """
       INSERT INTO comms_photos
-        (kind, student_id, variant, school_id, event_id, s3_key, md5, mime_type, byte_size,
-         source, source_ref, uploaded_by_email)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, 'image/jpeg', 1024, $8, $9, 'ops@avantifellows.org')
+        (kind, student_id, variant, school_id, centre_id, event_id, s3_key, md5, mime_type,
+         byte_size, source, source_ref, uploaded_by_email)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'image/jpeg', 1024, $9, $10, 'ops@avantifellows.org')
       RETURNING id
       """,
       [
@@ -118,6 +140,7 @@ defmodule Dbservice.CommsPhotosSchemaTest do
         fields[:student_id],
         fields[:variant],
         scope.school_id,
+        fields[:centre_id],
         fields[:event_id],
         key,
         Map.get(fields, :md5, "0123456789abcdef0123456789abcdef"),
@@ -169,6 +192,15 @@ defmodule Dbservice.CommsPhotosSchemaTest do
       ).rows
 
     %{student_id: student_id, school_id: insert_school!()}
+  end
+
+  defp insert_centre! do
+    [[id]] =
+      Repo.query!(
+        "INSERT INTO centres (name, inserted_at, updated_at) VALUES ('City centre', now(), now()) RETURNING id"
+      ).rows
+
+    id
   end
 
   defp assert_constraint(code, query) do

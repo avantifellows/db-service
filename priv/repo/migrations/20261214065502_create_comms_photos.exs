@@ -7,10 +7,11 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
   # apps read them too: the CRM indexes event photos through an LMS feed and reads the files
   # from S3.
   #
-  # Every photo belongs to a school (events outside centres stay out of these tables). Rows are
-  # soft-deleted; the LMS moves the file to a `deleted/` prefix that S3 expires after 30 days.
+  # Every photo and event belongs to a school, a centre, or both (a city centre has no school):
+  # the LMS grants access from them the same way it does for the rest of its data, plus the comms
+  # role and admins. Events outside centres stay out of these tables. Rows are soft-deleted; the LMS moves the file to a `deleted/` prefix that S3 expires after 30 days.
   def change do
-    # The foreign keys lock "school", "student" and "user" until the migration's transaction
+    # The foreign keys lock "school", "centres", "student" and "user" until the migration's transaction
     # ends. A bounded lock_timeout makes the deploy give up and retry instead of queueing every
     # later write behind a long one. SET LOCAL is scoped to the migration transaction.
     execute("SET LOCAL lock_timeout = '5s'", "SET LOCAL lock_timeout = '5s'")
@@ -18,7 +19,8 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
     create table(:comms_photo_events) do
       add(:name, :string, size: 255, null: false)
       add(:held_on, :date)
-      add(:school_id, references(:school, on_delete: :nothing), null: false)
+      add(:school_id, references(:school, on_delete: :nothing))
+      add(:centre_id, references(:centres, on_delete: :nothing))
       add(:description, :text)
       add(:created_by_email, :string, size: 255, null: false)
       add(:created_by_user_id, references(:user, on_delete: :nothing))
@@ -29,13 +31,6 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
       timestamps(default: fragment("now()"), null: false)
     end
 
-    # Target of the composite foreign key below: an event photo's school is its event's school.
-    create(
-      unique_index(:comms_photo_events, [:id, :school_id],
-        name: :comms_photo_events_id_school_idx
-      )
-    )
-
     create(
       index(:comms_photo_events, [:school_id, :held_on],
         where: "deleted_at IS NULL",
@@ -43,7 +38,20 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
       )
     )
 
+    create(
+      index(:comms_photo_events, [:centre_id, :held_on],
+        where: "deleted_at IS NULL AND centre_id IS NOT NULL",
+        name: :comms_photo_events_centre_live_idx
+      )
+    )
+
     create(index(:comms_photo_events, [:updated_at, :id], name: :comms_photo_events_feed_idx))
+
+    create(
+      constraint(:comms_photo_events, :comms_photo_events_place_check,
+        check: "school_id IS NOT NULL OR centre_id IS NOT NULL"
+      )
+    )
 
     create(
       constraint(:comms_photo_events, :comms_photo_events_deleted_check,
@@ -56,10 +64,12 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
       # Portraits only: the one student a portrait shows, and which of the three versions it is.
       add(:student_id, references(:student, on_delete: :nothing))
       add(:variant, :string)
-      # Snapshotted at upload (autofilled from the student's school, editable): visibility and the
-      # CRM's donor attribution follow the school the photo was taken at, not later transfers.
-      add(:school_id, references(:school, on_delete: :nothing), null: false)
-      add(:event_id, :bigint)
+      # Where the photo belongs, set at upload from the page it was uploaded on (an event photo
+      # copies its event's): visibility and the CRM's donor attribution follow it, not later
+      # transfers.
+      add(:school_id, references(:school, on_delete: :nothing))
+      add(:centre_id, references(:centres, on_delete: :nothing))
+      add(:event_id, references(:comms_photo_events, on_delete: :nothing))
       add(:visit_id, references(:lms_pm_school_visits, on_delete: :nothing))
       add(:description, :text)
       add(:taken_on, :date)
@@ -82,15 +92,6 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
 
       timestamps(default: fragment("now()"), null: false)
     end
-
-    execute(
-      """
-      ALTER TABLE comms_photos
-        ADD CONSTRAINT comms_photos_event_school_fkey
-        FOREIGN KEY (event_id, school_id) REFERENCES comms_photo_events (id, school_id)
-      """,
-      "ALTER TABLE comms_photos DROP CONSTRAINT comms_photos_event_school_fkey"
-    )
 
     create(unique_index(:comms_photos, [:s3_key], name: :comms_photos_s3_key_idx))
 
@@ -119,10 +120,23 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
       )
     )
 
+    create(
+      index(:comms_photos, [:centre_id, :kind],
+        where: "deleted_at IS NULL AND centre_id IS NOT NULL",
+        name: :comms_photos_centre_live_idx
+      )
+    )
+
     create(index(:comms_photos, [:event_id], where: "event_id IS NOT NULL"))
 
     # The CRM feed pages through changes by (updated_at, id); a delete is an update.
     create(index(:comms_photos, [:updated_at, :id], name: :comms_photos_feed_idx))
+
+    create(
+      constraint(:comms_photos, :comms_photos_place_check,
+        check: "school_id IS NOT NULL OR centre_id IS NOT NULL"
+      )
+    )
 
     create(
       constraint(:comms_photos, :comms_photos_kind_check,
