@@ -78,17 +78,29 @@ Academic Year.
 _Avoid_: phase template, static eight-phase list
 
 **Phase**:
-A stable item in a Phase Plan with a Grade, title, order, Locked/Open state,
-Markdown Guidance, and one or more ordered Post-Session Questions.
+A stable item in a Phase Plan with a Grade, title, order, a stored state
+(Locked, Open, Replacement Draft or Archived), Markdown Guidance, and one or
+more ordered Post-Session Questions. Only Locked and Open Phases are in the
+Plan's sequence.
 _Avoid_: storing the displayed Phase number as identity
+
+**Replacement Draft**:
+A Phase an Admin is preparing to take the place of a Grade's Active Phase. It
+points at that Phase through `replaces_phase_id` and is hidden from Mentors.
+_Avoid_: Locked Phase, copy of a Phase
+
+**Archived Phase**:
+A Phase that was replaced. Its Notes are kept; LMS hides it from Mentors and
+shows it read-only to Admins.
+_Avoid_: Closed Phase, deleted Phase
 
 **Active Phase**:
 The latest ordered Open Phase for a Grade in a Phase Plan, derived at read time.
 _Avoid_: persisted active flag, manual Make Active action
 
 **Phase State Transition**:
-An audit event recording a Phase's Open/Locked change, human actor, and
-occurrence time. The timeline lets LMS derive which Phase was Active when a
+An audit event recording a Phase's state change (open, lock, replace or undo
+of a replace), human actor, and occurrence time. The timeline lets LMS derive which Phase was Active when a
 Mentor-Mentee Mapping began.
 The authenticated email is the required actor snapshot; `actor_user_id` is an
 optional link because LMS access does not require a canonical `user` row.
@@ -378,6 +390,34 @@ existing data or complete that operational rollout. Deploy schema before LMS.
 Production should use forward fixes: `down` restores unconditional Follow-up
 immutability and drops the companion table, losing its audit history, and cannot
 restore erased text. Exercise rollback only on disposable databases.
+
+### Phase replacement (LMS #614)
+
+last_updated: 2026-12-07
+
+`20261211141912_allow_holistic_mentorship_phase_replacement` lets LMS replace a
+Grade's Active Phase with a new one and keep the old one as an Archived Phase.
+LMS owns the transactions; the database only refuses states that should never
+exist.
+
+- `holistic_mentorship_phases.state` is one of `locked`, `open`,
+  `replacement_draft`, `archived`.
+- Transition rows are limited to the six changes LMS makes: `locked` to `open`,
+  `open` to `locked`, `open` to `archived` and `replacement_draft` to `open`
+  (replace), `open` to `replacement_draft` and `archived` to `open` (undo).
+- `replaces_phase_id` links a replacement to the Phase it replaces and stays set
+  after the replacement goes live. At most one Phase may point at a given Phase,
+  a Replacement Draft must have the link, a Locked Phase must not, and a Phase
+  cannot replace itself.
+- `hm_phases_replacement_scope_check` keeps a replacement and its target in the
+  same Phase Plan and Grade, checked from both sides. Its errors carry that
+  constraint name.
+- Not enforced here: that a Replacement Draft sits at the position right after
+  its target, and which Phase is Active. LMS keeps both.
+
+Deploy schema before LMS. It is additive: nothing uses the new states or the
+column until LMS writes them. `down` fails once a row uses a new state; use
+forward fixes on any database that holds Holistic data.
 
 ### Post-Session Note Challenge Categories (LMS #457)
 
