@@ -9,7 +9,18 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
   #
   # Every photo and event belongs to a school, a centre, or both (a city centre has no school):
   # the LMS grants access from them the same way it does for the rest of its data, plus the comms
-  # role and admins. Events outside centres stay out of these tables. Rows are soft-deleted; the LMS moves the file to a `deleted/` prefix that S3 expires after 30 days.
+  # role and admins. Events outside centres stay out of these tables. Rows are soft-deleted;
+  # the LMS moves the file to a `deleted/` prefix that S3 expires after 30 days.
+  #
+  # The database, not the LMS, keeps these honest (triggers at the end):
+  # - updated_at is set on every update, and tagging/untagging a student touches the photo, so
+  #   the CRM feed sees every change.
+  # - an event photo takes its school and centre from its event; a centre must be in the school.
+  # - an event can't be soft-deleted while it has live photos (the LMS deletes them first, in
+  #   the same transaction).
+  # Deleting a student who has a portrait, or a school/centre with photos, is refused (the files
+  # in S3 must be removed deliberately); tag links go with the student; user links are nulled
+  # (the email stays).
   def change do
     # The foreign keys lock "school", "centres", "student" and "user" until the migration's transaction
     # ends. A bounded lock_timeout makes the deploy give up and retry instead of queueing every
@@ -23,10 +34,10 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
       add(:centre_id, references(:centres, on_delete: :nothing))
       add(:description, :text)
       add(:created_by_email, :string, size: 255, null: false)
-      add(:created_by_user_id, references(:user, on_delete: :nothing))
+      add(:created_by_user_id, references(:user, on_delete: :nilify_all))
       add(:deleted_at, :utc_datetime)
       add(:deleted_by_email, :string, size: 255)
-      add(:deleted_by_user_id, references(:user, on_delete: :nothing))
+      add(:deleted_by_user_id, references(:user, on_delete: :nilify_all))
 
       timestamps(default: fragment("now()"), null: false)
     end
@@ -65,8 +76,8 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
       add(:student_id, references(:student, on_delete: :nothing))
       add(:variant, :string)
       # Where the photo belongs, set at upload from the page it was uploaded on (an event photo
-      # copies its event's): visibility and the CRM's donor attribution follow it, not later
-      # transfers.
+      # takes its event's, by trigger): visibility and the CRM's donor attribution follow it, not
+      # later transfers.
       add(:school_id, references(:school, on_delete: :nothing))
       add(:centre_id, references(:centres, on_delete: :nothing))
       add(:event_id, references(:comms_photo_events, on_delete: :nothing))
@@ -85,10 +96,10 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
       add(:source, :string, size: 64, null: false, default: "upload")
       add(:source_ref, :string, size: 255)
       add(:uploaded_by_email, :string, size: 255, null: false)
-      add(:uploaded_by_user_id, references(:user, on_delete: :nothing))
+      add(:uploaded_by_user_id, references(:user, on_delete: :nilify_all))
       add(:deleted_at, :utc_datetime)
       add(:deleted_by_email, :string, size: 255)
-      add(:deleted_by_user_id, references(:user, on_delete: :nothing))
+      add(:deleted_by_user_id, references(:user, on_delete: :nilify_all))
 
       timestamps(default: fragment("now()"), null: false)
     end
@@ -186,12 +197,12 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
     )
 
     # Who appears in an event (or later visit) photo. A portrait's one student is on the photo row.
-    # Tagging a student here must also touch the photo's updated_at so the CRM feed picks it up.
+    # Tagging or untagging touches the photo's updated_at (trigger) so the CRM feed picks it up.
     create table(:comms_photo_students) do
       add(:photo_id, references(:comms_photos, on_delete: :delete_all), null: false)
-      add(:student_id, references(:student, on_delete: :nothing), null: false)
+      add(:student_id, references(:student, on_delete: :delete_all), null: false)
       add(:added_by_email, :string, size: 255, null: false)
-      add(:added_by_user_id, references(:user, on_delete: :nothing))
+      add(:added_by_user_id, references(:user, on_delete: :nilify_all))
 
       timestamps(default: fragment("now()"), null: false, updated_at: false)
     end
@@ -203,5 +214,152 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
     )
 
     create(index(:comms_photo_students, [:student_id]))
+
+    create_triggers()
+  end
+
+  # Columns are UTC `timestamp without time zone`, as Ecto writes them.
+  @now "(now() AT TIME ZONE 'UTC')"
+
+  defp create_triggers do
+    execute(
+      """
+      CREATE FUNCTION comms_photos_touch() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        NEW.updated_at := #{@now};
+        RETURN NEW;
+      END;
+      $$
+      """,
+      "DROP FUNCTION comms_photos_touch()"
+    )
+
+    for table <- ["comms_photos", "comms_photo_events"] do
+      execute(
+        "CREATE TRIGGER #{table}_touch BEFORE UPDATE ON #{table} FOR EACH ROW EXECUTE FUNCTION comms_photos_touch()",
+        "DROP TRIGGER #{table}_touch ON #{table}"
+      )
+    end
+
+    execute(
+      """
+      CREATE FUNCTION comms_photo_students_touch_photo() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        UPDATE comms_photos SET updated_at = #{@now}
+        WHERE id = CASE WHEN TG_OP = 'DELETE' THEN OLD.photo_id ELSE NEW.photo_id END;
+        RETURN NULL;
+      END;
+      $$
+      """,
+      "DROP FUNCTION comms_photo_students_touch_photo()"
+    )
+
+    execute(
+      """
+      CREATE TRIGGER comms_photo_students_touch_photo AFTER INSERT OR DELETE ON comms_photo_students
+      FOR EACH ROW EXECUTE FUNCTION comms_photo_students_touch_photo()
+      """,
+      "DROP TRIGGER comms_photo_students_touch_photo ON comms_photo_students"
+    )
+
+    # A centre must be in the school when both are set (photos and events).
+    execute(
+      """
+      CREATE FUNCTION comms_photos_check_place() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE
+        event_deleted_at timestamp;
+      BEGIN
+        -- Nested: NEW.event_id exists only on comms_photos.
+        IF TG_TABLE_NAME = 'comms_photos' THEN
+          IF NEW.event_id IS NOT NULL THEN
+            -- FOR SHARE: waits for a concurrent move of the event, so the photo can't keep a
+            -- stale place. A live photo can't join (or be restored into) a deleted event.
+            SELECT e.school_id, e.centre_id, e.deleted_at INTO NEW.school_id, NEW.centre_id, event_deleted_at
+            FROM comms_photo_events e WHERE e.id = NEW.event_id FOR SHARE;
+            IF event_deleted_at IS NOT NULL AND NEW.deleted_at IS NULL THEN
+              RAISE EXCEPTION 'comms photo event % is deleted', NEW.event_id USING ERRCODE = '23514';
+            END IF;
+          END IF;
+        END IF;
+        IF NEW.school_id IS NOT NULL AND NEW.centre_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM centres c WHERE c.id = NEW.centre_id AND c.school_id = NEW.school_id
+        ) THEN
+          RAISE EXCEPTION 'comms photo centre % is not in school %', NEW.centre_id, NEW.school_id
+            USING ERRCODE = '23514';
+        END IF;
+        RETURN NEW;
+      END;
+      $$
+      """,
+      "DROP FUNCTION comms_photos_check_place()"
+    )
+
+    execute(
+      """
+      CREATE TRIGGER comms_photos_check_place
+      BEFORE INSERT OR UPDATE OF event_id, school_id, centre_id, deleted_at ON comms_photos
+      FOR EACH ROW EXECUTE FUNCTION comms_photos_check_place()
+      """,
+      "DROP TRIGGER comms_photos_check_place ON comms_photos"
+    )
+
+    execute(
+      """
+      CREATE TRIGGER comms_photo_events_check_place
+      BEFORE INSERT OR UPDATE OF school_id, centre_id ON comms_photo_events
+      FOR EACH ROW EXECUTE FUNCTION comms_photos_check_place()
+      """,
+      "DROP TRIGGER comms_photo_events_check_place ON comms_photo_events"
+    )
+
+    # Moving an event moves its photos with it.
+    execute(
+      """
+      CREATE FUNCTION comms_photo_events_move_photos() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        UPDATE comms_photos SET school_id = NEW.school_id, centre_id = NEW.centre_id
+        WHERE event_id = NEW.id;
+        RETURN NULL;
+      END;
+      $$
+      """,
+      "DROP FUNCTION comms_photo_events_move_photos()"
+    )
+
+    execute(
+      """
+      CREATE TRIGGER comms_photo_events_move_photos
+      AFTER UPDATE OF school_id, centre_id ON comms_photo_events
+      FOR EACH ROW
+      WHEN (OLD.school_id IS DISTINCT FROM NEW.school_id OR OLD.centre_id IS DISTINCT FROM NEW.centre_id)
+      EXECUTE FUNCTION comms_photo_events_move_photos()
+      """,
+      "DROP TRIGGER comms_photo_events_move_photos ON comms_photo_events"
+    )
+
+    execute(
+      """
+      CREATE FUNCTION comms_photo_events_keep_live_photos() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM comms_photos WHERE event_id = NEW.id AND deleted_at IS NULL) THEN
+          RAISE EXCEPTION 'comms photo event % still has live photos; delete them first', NEW.id
+            USING ERRCODE = '23514';
+        END IF;
+        RETURN NEW;
+      END;
+      $$
+      """,
+      "DROP FUNCTION comms_photo_events_keep_live_photos()"
+    )
+
+    execute(
+      """
+      CREATE TRIGGER comms_photo_events_keep_live_photos
+      BEFORE UPDATE OF deleted_at ON comms_photo_events
+      FOR EACH ROW WHEN (OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL)
+      EXECUTE FUNCTION comms_photo_events_keep_live_photos()
+      """,
+      "DROP TRIGGER comms_photo_events_keep_live_photos ON comms_photo_events"
+    )
   end
 end

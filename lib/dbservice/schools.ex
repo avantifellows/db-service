@@ -115,7 +115,9 @@ defmodule Dbservice.Schools do
 
   """
   def delete_school(%School{} = school) do
-    Repo.delete(school)
+    school
+    |> school_deletion_changeset()
+    |> Repo.delete()
   end
 
   @doc """
@@ -171,7 +173,19 @@ defmodule Dbservice.Schools do
     session_count =
       Repo.aggregate(school_group_join(GroupSession, school), :count)
 
+    # Centre photos (LMS-owned), deleted ones included: the foreign keys cover every row.
+    photo_count =
+      Repo.one(from(p in "comms_photos", where: p.school_id == ^school.id, select: count(p.id))) +
+        Repo.one(
+          from(e in "comms_photo_events", where: e.school_id == ^school.id, select: count(e.id))
+        )
+
     cond do
+      photo_count > 0 ->
+        {:error,
+         "Cannot delete school #{school.code}: #{photo_count} centre photo(s) or event(s) " <>
+           "still reference it"}
+
       enrollment_count > 0 or membership_count > 0 ->
         {:error,
          "Cannot delete school #{school.code}: #{enrollment_count} enrollment record(s) and " <>
@@ -211,6 +225,14 @@ defmodule Dbservice.Schools do
   defp school_deletion_changeset(school) do
     school
     |> Ecto.Changeset.change()
+    |> Ecto.Changeset.foreign_key_constraint(:id,
+      name: :comms_photos_school_id_fkey,
+      message: "school has centre photos; delete them in the LMS first"
+    )
+    |> Ecto.Changeset.foreign_key_constraint(:id,
+      name: :comms_photo_events_school_id_fkey,
+      message: "school has centre photo events; delete them in the LMS first"
+    )
     |> Ecto.Changeset.foreign_key_constraint(:id,
       name: :school_batch_school_id_fkey,
       message: "school still has batches mapped to it (school_batch)"

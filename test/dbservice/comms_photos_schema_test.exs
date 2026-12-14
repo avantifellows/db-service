@@ -43,12 +43,13 @@ defmodule Dbservice.CommsPhotosSchemaTest do
 
   test "a photo or event needs a school, a centre, or both" do
     scope = insert_scope()
-    centre_id = insert_centre!()
+    centre_id = insert_centre!(scope.school_id)
 
     assert_constraint(:check_violation, fn ->
       insert_photo(%{scope | school_id: nil}, %{
-        kind: "event",
-        event_id: insert_event!(scope.school_id)
+        kind: "student_portrait",
+        student_id: scope.student_id,
+        variant: "cutout"
       })
     end)
 
@@ -112,6 +113,138 @@ defmodule Dbservice.CommsPhotosSchemaTest do
 
     assert {:ok, _} = tag(photo_id, scope.student_id)
     assert_constraint(:unique_violation, fn -> tag(photo_id, scope.student_id) end)
+  end
+
+  test "an event photo takes its event's school and centre, and moves with it" do
+    scope = insert_scope()
+    centre_id = insert_centre!(scope.school_id)
+    event_id = insert_event!(scope.school_id)
+
+    {:ok, %{rows: [[photo_id]]}} =
+      insert_photo(%{scope | school_id: insert_school!()}, %{
+        kind: "event",
+        event_id: event_id,
+        centre_id: centre_id
+      })
+
+    assert place(photo_id) == [scope.school_id, nil]
+
+    Repo.query!("UPDATE comms_photo_events SET centre_id = $1 WHERE id = $2", [
+      centre_id,
+      event_id
+    ])
+
+    assert place(photo_id) == [scope.school_id, centre_id]
+  end
+
+  test "a centre must be in the photo's or event's school" do
+    scope = insert_scope()
+    elsewhere = insert_centre!(insert_school!())
+
+    assert_constraint(:check_violation, fn ->
+      insert_portrait(scope, "colour", %{centre_id: elsewhere})
+    end)
+
+    assert_constraint(:check_violation, fn ->
+      Repo.query(
+        "INSERT INTO comms_photo_events (name, school_id, centre_id, created_by_email) VALUES ('Diwali', $1, $2, 'ops@avantifellows.org')",
+        [scope.school_id, elsewhere]
+      )
+    end)
+  end
+
+  test "keeps updated_at current, and tagging or untagging touches the photo" do
+    scope = insert_scope()
+
+    {:ok, %{rows: [[photo_id]]}} =
+      insert_photo(scope, %{kind: "event", event_id: insert_event!(scope.school_id)})
+
+    backdate(photo_id)
+
+    Repo.query!("UPDATE comms_photos SET description = 'Lamps' WHERE id = $1", [photo_id])
+    assert recent?(photo_id)
+
+    backdate(photo_id)
+    assert {:ok, _} = tag(photo_id, scope.student_id)
+    assert recent?(photo_id)
+
+    backdate(photo_id)
+    Repo.query!("DELETE FROM comms_photo_students WHERE photo_id = $1", [photo_id])
+    assert recent?(photo_id)
+  end
+
+  test "an event can't be deleted while it has live photos" do
+    scope = insert_scope()
+    event_id = insert_event!(scope.school_id)
+    {:ok, %{rows: [[photo_id]]}} = insert_photo(scope, %{kind: "event", event_id: event_id})
+
+    delete_event =
+      "UPDATE comms_photo_events SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1"
+
+    assert_constraint(:check_violation, fn -> Repo.query(delete_event, [event_id]) end)
+
+    Repo.query!(
+      "UPDATE comms_photos SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
+      [photo_id]
+    )
+
+    assert {:ok, _} = Repo.query(delete_event, [event_id])
+
+    assert_constraint(:check_violation, fn ->
+      insert_photo(scope, %{kind: "event", event_id: event_id})
+    end)
+
+    assert_constraint(:check_violation, fn ->
+      Repo.query(
+        "UPDATE comms_photos SET deleted_at = NULL, deleted_by_email = NULL WHERE id = $1",
+        [photo_id]
+      )
+    end)
+  end
+
+  test "deleting a student with a portrait or a school with photos is refused; tags go with the student" do
+    scope = insert_scope()
+
+    {:ok, %{rows: [[photo_id]]}} =
+      insert_photo(scope, %{kind: "event", event_id: insert_event!(scope.school_id)})
+
+    tagged = insert_scope()
+    {:ok, _} = tag(photo_id, tagged.student_id)
+
+    student = Repo.get!(Dbservice.Users.Student, tagged.student_id)
+    assert {:ok, _} = Dbservice.Users.delete_student(student)
+
+    assert Repo.query!("SELECT count(*) FROM comms_photo_students WHERE photo_id = $1", [photo_id]).rows ==
+             [[0]]
+
+    {:ok, _} = insert_portrait(scope, "colour")
+    student = Repo.get!(Dbservice.Users.Student, scope.student_id)
+
+    assert {:error, %Ecto.Changeset{errors: [id: {msg, _}]}} =
+             Dbservice.Users.delete_student(student)
+
+    assert msg =~ "centre photos"
+
+    school = Repo.get!(Dbservice.Schools.School, scope.school_id)
+    assert {:error, %Ecto.Changeset{}} = Dbservice.Schools.delete_school(school)
+  end
+
+  defp place(photo_id) do
+    Repo.query!("SELECT school_id, centre_id FROM comms_photos WHERE id = $1", [photo_id]).rows
+    |> hd()
+  end
+
+  defp backdate(photo_id) do
+    Repo.query!("ALTER TABLE comms_photos DISABLE TRIGGER comms_photos_touch")
+    Repo.query!("UPDATE comms_photos SET updated_at = '2000-01-01' WHERE id = $1", [photo_id])
+    Repo.query!("ALTER TABLE comms_photos ENABLE TRIGGER comms_photos_touch")
+  end
+
+  defp recent?(photo_id) do
+    [[updated_at]] =
+      Repo.query!("SELECT updated_at FROM comms_photos WHERE id = $1", [photo_id]).rows
+
+    updated_at.year > 2000
   end
 
   defp insert_portrait(scope, variant, extra \\ %{}) do
@@ -194,10 +327,11 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     %{student_id: student_id, school_id: insert_school!()}
   end
 
-  defp insert_centre! do
+  defp insert_centre!(school_id) do
     [[id]] =
       Repo.query!(
-        "INSERT INTO centres (name, inserted_at, updated_at) VALUES ('City centre', now(), now()) RETURNING id"
+        "INSERT INTO centres (name, school_id, inserted_at, updated_at) VALUES ('Centre', $1, now(), now()) RETURNING id",
+        [school_id]
       ).rows
 
     id

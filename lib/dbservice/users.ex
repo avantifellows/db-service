@@ -583,7 +583,15 @@ defmodule Dbservice.Users do
 
   """
   def delete_student(%Student{} = student) do
-    Repo.delete(student)
+    # A student with a centre-photos portrait (comms_photos, LMS-owned) is refused: the
+    # photo's files in S3 must be removed deliberately first.
+    student
+    |> Ecto.Changeset.change()
+    |> Ecto.Changeset.foreign_key_constraint(:id,
+      name: :comms_photos_student_id_fkey,
+      message: "student has centre photos; delete them in the LMS first"
+    )
+    |> Repo.delete()
   end
 
   @doc """
