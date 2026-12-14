@@ -4,7 +4,7 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
   import Ecto.Query
 
   alias Dbservice.EnrollmentRecords.EnrollmentRecord
-  alias Dbservice.G10Boards
+  alias Dbservice.G10Boards.G10Board
   alias Dbservice.Grades.Grade
   alias Dbservice.Groups.Group
   alias Dbservice.LmsStudentRegistrationMode
@@ -3607,8 +3607,8 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
           assert response["error"]["fields"] == ["g10_board"]
         end
 
-        pseb = G10Boards.get_g10_board_by_code("PSEB")
-        {:ok, inactive_pseb} = G10Boards.update_g10_board(pseb, %{is_active: false})
+        from(b in G10Board, where: b.code == "PSEB")
+        |> Repo.update_all(set: [is_active: false])
 
         conn = lms_update(recycle(conn), student.id, Map.put(base_params, "g10_board", "PSEB"))
         response = json_response(conn, 422)
@@ -3616,7 +3616,8 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
         assert response["error"]["message"] == "Grade 10 Board must be one of the listed boards"
         assert response["error"]["fields"] == ["g10_board"]
 
-        {:ok, _} = G10Boards.update_g10_board(inactive_pseb, %{is_active: true})
+        from(b in G10Board, where: b.code == "PSEB")
+        |> Repo.update_all(set: [is_active: true])
       end
     end
 
@@ -4089,6 +4090,76 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
                "father_name" => %{"old" => student.father_name, "new" => "Suresh"},
                "g10_board" => %{"old" => nil, "new" => "CBSE"}
              }
+    end
+
+    test "enforces 255-character cap and whitespace-as-blank on annual_family_income", %{
+      conn: conn
+    } do
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+
+      school = insert_school!()
+      grade = insert_grade!(11)
+      batch = insert_nvs_batch!(11, "engineering")
+
+      {_user, student} =
+        insert_enrolled_student!(school, grade, batch, %{
+          annual_family_income: nil
+        })
+
+      base_params = %{
+        "registration_mode" => "phone",
+        "actor" => actor(),
+        "school" => %{"code" => school.code, "udise_code" => school.udise_code},
+        "program_id" => 64,
+        "academic_year" => "2026-2027",
+        "start_date" => "2026-07-01"
+      }
+
+      # Whitespace-only when stored value is NULL is a no-op with no audit row
+      conn =
+        lms_update(
+          conn,
+          student.id,
+          Map.put(base_params, "annual_family_income", "   ")
+        )
+
+      response = json_response(conn, 200)
+      assert response["changed_fields"] == []
+      assert response["audit_id"] == nil
+      assert Repo.get!(Student, student.id).annual_family_income == nil
+      assert Repo.aggregate(Dbservice.LmsStudentWriteAudit, :count, :id) == 0
+
+      # 256 characters refused with 422 field_too_long
+      conn =
+        lms_update(
+          recycle(conn),
+          student.id,
+          Map.put(base_params, "annual_family_income", String.duplicate("a", 256))
+        )
+
+      response = json_response(conn, 422)
+      assert response["error"]["code"] == "field_too_long"
+
+      assert response["error"]["message"] ==
+               "Annual Family Income must be 255 characters or fewer"
+
+      assert response["error"]["fields"] == ["annual_family_income"]
+      assert Repo.get!(Student, student.id).annual_family_income == nil
+      assert Repo.aggregate(Dbservice.LmsStudentWriteAudit, :count, :id) == 0
+
+      # 255 characters accepted
+      max_value = String.duplicate("a", 255)
+
+      conn =
+        lms_update(
+          recycle(conn),
+          student.id,
+          Map.put(base_params, "annual_family_income", max_value)
+        )
+
+      assert json_response(conn, 200)["changed_fields"] == ["annual_family_income"]
+      assert Repo.get!(Student, student.id).annual_family_income == max_value
     end
   end
 

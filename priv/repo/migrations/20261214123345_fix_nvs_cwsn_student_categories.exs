@@ -1,7 +1,8 @@
 defmodule Dbservice.Repo.Migrations.FixNvsCwsnStudentCategories do
   @moduledoc """
   One-time fix for NVS (program 64) students marked `physically_handicapped = true`
-  whose non-blank `category` is missing the `PWD-` prefix (af_lms#645 / db-service#920):
+  whose trimmed `category` is one of the five standard non-PWD values (`Gen`,
+  `OBC`, `SC`, `ST`, `Gen-EWS`) (af_lms#645 / db-service#920):
 
       Gen-EWS     -> PWD-EWS
       <category>  -> PWD-<category>
@@ -9,8 +10,10 @@ defmodule Dbservice.Repo.Migrations.FixNvsCwsnStudentCategories do
   Only students with a current batch enrollment (`enrollment_record.group_type = 'batch'`,
   `is_current = true`) in a batch with `program_id = 64` are touched. Before updating,
   the affected `(id, category, updated_at)` rows are snapshotted into
-  `bak_20261214123345_student_category` so `down/0` can restore them and drop the
-  backup table.
+  `bak_20261214123345_student_category`. The update re-checks the live row so any
+  concurrent edit between snapshot and update is preserved, and `down/0` restores
+  only rows whose current category still matches what the migration wrote before
+  dropping the backup table.
   """
   use Ecto.Migration
 
@@ -49,8 +52,7 @@ defmodule Dbservice.Repo.Migrations.FixNvsCwsnStudentCategories do
     FROM student s
     WHERE s.physically_handicapped = true
       AND s.category IS NOT NULL
-      AND btrim(s.category) <> ''
-      AND btrim(s.category) NOT LIKE 'PWD-%'
+      AND btrim(s.category) IN ('Gen', 'OBC', 'SC', 'ST', 'Gen-EWS')
       AND EXISTS (
         SELECT 1
         FROM enrollment_record er
@@ -72,7 +74,9 @@ defmodule Dbservice.Repo.Migrations.FixNvsCwsnStudentCategories do
         END,
         updated_at = NOW()
     FROM #{table_name} b
-    WHERE s.id = b.id;
+    WHERE s.id = b.id
+      AND s.category IS NOT DISTINCT FROM b.category
+      AND s.physically_handicapped = true;
     """
   end
 
@@ -82,7 +86,11 @@ defmodule Dbservice.Repo.Migrations.FixNvsCwsnStudentCategories do
     SET category = b.category,
         updated_at = b.updated_at
     FROM #{table_name} b
-    WHERE s.id = b.id;
+    WHERE s.id = b.id
+      AND s.category = CASE
+            WHEN btrim(b.category) = 'Gen-EWS' THEN 'PWD-EWS'
+            ELSE 'PWD-' || btrim(b.category)
+          END;
     """
   end
 

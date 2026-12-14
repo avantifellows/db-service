@@ -10,7 +10,6 @@ defmodule Dbservice.LmsStudentUpdate do
 
   alias Dbservice.Batches.Batch
   alias Dbservice.EnrollmentRecords.EnrollmentRecord
-  alias Dbservice.G10Boards
   alias Dbservice.Grades
   alias Dbservice.GroupUsers
   alias Dbservice.Groups
@@ -67,19 +66,16 @@ defmodule Dbservice.LmsStudentUpdate do
                     "father_name",
                     "annual_family_income",
                     "g10_board",
-                    "percentage_in_grade_10_math",
-                    "percentage_in_grade_10_science",
                     "pen_number",
                     "g10_roll_no",
                     "tshirt_size",
                     "track_pant_size"
                   ] ++ @family_student_fields
-  @g10_percentage_fields ["percentage_in_grade_10_math", "percentage_in_grade_10_science"]
   # Optional details a teacher clears by emptying the box. Without this an
   # erased value would be stored as "", which reads as set-but-empty
-  # everywhere downstream. Only the fields added for #431: `last_name` is
-  # deliberately blanked by the name edit, not cleared.
-  @blankable_fields @contact_user_fields ++ @family_student_fields
+  # everywhere downstream. `last_name` is deliberately blanked by the name edit,
+  # not cleared.
+  @blankable_fields @contact_user_fields ++ @family_student_fields ++ ["annual_family_income"]
   # Ten digits and no leading zero, like the Student's own phone. Checked here
   # as well as in the LMS so a direct call can't store a number nobody can
   # ring. Not narrowed to [6-9]: a parent's number may still be a landline.
@@ -87,10 +83,9 @@ defmodule Dbservice.LmsStudentUpdate do
   # The varchar(255) columns among the editable fields. Postgres raises 22001
   # for an over-long value, which would surface as a 500, so the length is
   # checked here instead. `address` is a TEXT column and needs no cap;
-  # `father_name` predates this change but has the same column and the same
-  # problem.
+  # `father_name` and `annual_family_income` share the same varchar(255) column.
   @length_capped_fields (@contact_user_fields -- ["address"]) ++
-                          @family_student_fields ++ ["father_name"]
+                          @family_student_fields ++ ["father_name", "annual_family_income"]
   @max_text_length 255
   # Contact and household details are collected for physical centres only.
   # JNV NVS PMU did not ask for them, and HQ approved Annual Family Income only
@@ -121,6 +116,7 @@ defmodule Dbservice.LmsStudentUpdate do
     "guardian_phone" => "Guardian Phone",
     "guardian_profession" => "Guardian Profession",
     "guardian_education_level" => "Guardian Education Level",
+    "annual_family_income" => "Annual Family Income",
     "monthly_family_income" => "Monthly Family Income"
   }
   @locked_fields [
@@ -228,13 +224,11 @@ defmodule Dbservice.LmsStudentUpdate do
 
   defp reject_unsupported_fields(params) do
     nvs_fields =
-      if to_int(params["program_id"]) == @nvs_program_id, do: @g10_percentage_fields, else: []
+      if to_int(params["program_id"]) == @nvs_program_id,
+        do: LmsStudentIngestion.g10_percentage_fields(),
+        else: []
 
-    allowed =
-      @metadata_fields ++
-        (@editable_fields -- @g10_percentage_fields) ++
-        @locked_fields ++
-        nvs_fields
+    allowed = @metadata_fields ++ @editable_fields ++ @locked_fields ++ nvs_fields
 
     case params |> Map.keys() |> Enum.reject(&(&1 in allowed)) |> Enum.sort() do
       [] ->
@@ -367,13 +361,9 @@ defmodule Dbservice.LmsStudentUpdate do
 
   defp validate_board_input(params) when not is_map_key(params, "g10_board"), do: :ok
 
-  defp validate_board_input(%{"g10_board" => "Others"}), do: :ok
-
-  defp validate_board_input(%{"g10_board" => board}) when is_binary(board) do
-    if G10Boards.active_code?(board), do: :ok, else: invalid_g10_board_error()
+  defp validate_board_input(%{"g10_board" => board}) do
+    if LmsStudentIngestion.valid_g10_board?(board), do: :ok, else: invalid_g10_board_error()
   end
-
-  defp validate_board_input(_params), do: invalid_g10_board_error()
 
   defp invalid_g10_board_error do
     {:error,
@@ -386,7 +376,7 @@ defmodule Dbservice.LmsStudentUpdate do
   end
 
   defp validate_g10_percentage_inputs(params) do
-    Enum.reduce_while(@g10_percentage_fields, :ok, fn field, _acc ->
+    Enum.reduce_while(LmsStudentIngestion.g10_percentage_fields(), :ok, fn field, _acc ->
       case Map.fetch(params, field) do
         :error ->
           {:cont, :ok}
@@ -1094,7 +1084,7 @@ defmodule Dbservice.LmsStudentUpdate do
       end)
       |> Kernel.++(
         params
-        |> Map.take(@student_fields)
+        |> Map.take(student_fields())
         |> Enum.map(fn {field, new} ->
           old = Map.get(student, String.to_existing_atom(field))
           {field, old_new(audit_value(field, old), audit_value(field, new))}
@@ -1142,7 +1132,7 @@ defmodule Dbservice.LmsStudentUpdate do
   defp update_student(student, params, plan, cohort?) do
     attrs =
       params
-      |> Map.take(@student_fields)
+      |> Map.take(student_fields())
       |> Map.merge(plan.student_attrs)
       |> Map.merge(phone_student_attrs(params, cohort?))
 
@@ -1376,8 +1366,10 @@ defmodule Dbservice.LmsStudentUpdate do
     end)
   end
 
+  defp student_fields, do: @student_fields ++ LmsStudentIngestion.g10_percentage_fields()
+
   defp normalize_g10_percentages(params) do
-    Enum.reduce(@g10_percentage_fields, params, fn field, acc ->
+    Enum.reduce(LmsStudentIngestion.g10_percentage_fields(), params, fn field, acc ->
       case Map.fetch(acc, field) do
         {:ok, value} ->
           case LmsStudentIngestion.parse_g10_percentage(value) do

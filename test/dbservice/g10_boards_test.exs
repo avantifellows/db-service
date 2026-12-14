@@ -7,7 +7,7 @@ defmodule Dbservice.G10BoardsTest do
 
   describe "g10_boards table and seed data" do
     test "has all 43 seeded boards in order with unique codes and expected entries" do
-      boards = G10Boards.list_g10_boards()
+      boards = G10Boards.list_active_g10_boards()
       assert length(boards) == 43
 
       codes = Enum.map(boards, & &1.code)
@@ -15,49 +15,47 @@ defmodule Dbservice.G10BoardsTest do
       assert Enum.map(boards, & &1.sort_order) == Enum.to_list(1..43)
       assert Enum.all?(boards, & &1.is_active)
 
-      cbse = G10Boards.get_g10_board_by_code("CBSE")
+      cbse = Repo.get_by!(G10Board, code: "CBSE")
       assert cbse.name == "Central Board of Secondary Education"
       assert cbse.board_group == "National"
       assert cbse.sort_order == 1
       assert cbse.search_aliases == []
 
-      cisce = G10Boards.get_g10_board_by_code("CISCE")
+      cisce = Repo.get_by!(G10Board, code: "CISCE")
       assert cisce.board_group == "National"
       assert cisce.search_aliases == ["ICSE"]
 
-      pseb = G10Boards.get_g10_board_by_code("PSEB")
+      pseb = Repo.get_by!(G10Board, code: "PSEB")
       assert pseb.name == "Punjab School Education Board"
       assert pseb.board_group == "State"
 
-      bse_odisha = G10Boards.get_g10_board_by_code("BSE Odisha")
+      bse_odisha = Repo.get_by!(G10Board, code: "BSE Odisha")
       assert bse_odisha.name == "Board of Secondary Education, Odisha"
       assert bse_odisha.board_group == "State"
 
-      punjab_open = G10Boards.get_g10_board_by_code("Punjab Open School")
+      punjab_open = Repo.get_by!(G10Board, code: "Punjab Open School")
       assert punjab_open.name == "Punjab Open School"
       assert punjab_open.board_group == "Open schooling"
     end
 
-    test "enforces unique code and valid board_group" do
-      assert {:error, changeset} =
-               G10Boards.create_g10_board(%{
-                 code: "CBSE",
-                 name: "Duplicate CBSE",
-                 board_group: "National",
-                 sort_order: 99
-               })
+    test "enforces unique code and valid board_group at the database level" do
+      assert_raise Ecto.ConstraintError, ~r/g10_boards_code_unique/, fn ->
+        Repo.insert!(%G10Board{
+          code: "CBSE",
+          name: "Duplicate CBSE",
+          board_group: "National",
+          sort_order: 99
+        })
+      end
 
-      assert "has already been taken" in errors_on(changeset).code
-
-      assert {:error, changeset} =
-               G10Boards.create_g10_board(%{
-                 code: "TEST_INVALID_GROUP",
-                 name: "Invalid Group Board",
-                 board_group: "International",
-                 sort_order: 99
-               })
-
-      assert "is invalid" in errors_on(changeset).board_group
+      assert_raise Ecto.ConstraintError, ~r/g10_boards_board_group_check/, fn ->
+        Repo.insert!(%G10Board{
+          code: "TEST_INVALID_GROUP",
+          name: "Invalid Group Board",
+          board_group: "International",
+          sort_order: 99
+        })
+      end
     end
 
     test "active_code?/1 and list_active_g10_boards/0 respect is_active and exclude aliases" do
@@ -69,8 +67,8 @@ defmodule Dbservice.G10BoardsTest do
       refute G10Boards.active_code?("Others")
       refute G10Boards.active_code?(nil)
 
-      pseb = G10Boards.get_g10_board_by_code("PSEB")
-      {:ok, %G10Board{is_active: false}} = G10Boards.update_g10_board(pseb, %{is_active: false})
+      from(b in G10Board, where: b.code == "PSEB")
+      |> Repo.update_all(set: [is_active: false])
 
       refute G10Boards.active_code?("PSEB")
       assert length(G10Boards.list_active_g10_boards()) == 42
@@ -87,7 +85,7 @@ defmodule Dbservice.G10BoardsTest do
         ["CBSE", "Central Board of Secondary Education", "National", 1, []]
       )
 
-      assert length(G10Boards.list_g10_boards()) == 43
+      assert Repo.aggregate(G10Board, :count, :id) == 43
     end
   end
 end

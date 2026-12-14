@@ -6,7 +6,7 @@ defmodule DbserviceWeb.LmsStudentIngestionControllerTest do
   alias Dbservice.AuthGroups
   alias Dbservice.Batches.Batch
   alias Dbservice.EnrollmentRecords.EnrollmentRecord
-  alias Dbservice.G10Boards
+  alias Dbservice.G10Boards.G10Board
   alias Dbservice.Grades.Grade
   alias Dbservice.Groups.Group
   alias Dbservice.Groups.AuthGroup
@@ -2206,8 +2206,8 @@ defmodule DbserviceWeb.LmsStudentIngestionControllerTest do
       end
 
       # Inactive board is rejected
-      pseb = G10Boards.get_g10_board_by_code("PSEB")
-      {:ok, _} = G10Boards.update_g10_board(pseb, %{is_active: false})
+      from(b in G10Board, where: b.code == "PSEB")
+      |> Repo.update_all(set: [is_active: false])
 
       inactive_response =
         conn

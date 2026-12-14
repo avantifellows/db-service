@@ -400,7 +400,7 @@ defmodule Dbservice.LmsStudentIngestion do
   defp validate_phone_g10_board(row) do
     case row["g10_board"] do
       board when is_binary(board) ->
-        if valid_g10_board_value?(String.trim(board)),
+        if valid_g10_board?(String.trim(board)),
           do: :ok,
           else: {:error, "Grade 10 Board must be one of the listed boards"}
 
@@ -828,14 +828,18 @@ defmodule Dbservice.LmsStudentIngestion do
 
     roll = get_in(row, ["student", "g10_roll_no"])
 
-    if valid_g10_board_value?(board) or (roll in [nil, ""] and board in [nil, ""]),
+    if valid_g10_board?(board) or (roll in [nil, ""] and board in [nil, ""]),
       do: :ok,
       else: {:error, "Grade 10 Board must be one of the listed boards"}
   end
 
-  defp valid_g10_board_value?("Others"), do: true
-  defp valid_g10_board_value?(board) when is_binary(board), do: G10Boards.active_code?(board)
-  defp valid_g10_board_value?(_board), do: false
+  @doc false
+  def g10_percentage_fields, do: @g10_percentage_fields
+
+  @doc false
+  def valid_g10_board?("Others"), do: true
+  def valid_g10_board?(board) when is_binary(board), do: G10Boards.active_code?(board)
+  def valid_g10_board?(_board), do: false
 
   defp validate_g10_percentages(row) do
     Enum.reduce_while(@g10_percentage_fields, :ok, fn field, _acc ->

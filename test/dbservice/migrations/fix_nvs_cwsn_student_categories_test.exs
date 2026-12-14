@@ -104,6 +104,11 @@ defmodule Dbservice.Migrations.FixNvsCwsnStudentCategoriesTest do
     nvs_blank_cat =
       insert_student_with_batch!(nvs_batch, %{physically_handicapped: true, category: nil})
 
+    nvs_non_standard =
+      insert_student_with_batch!(nvs_batch, %{physically_handicapped: true, category: nil})
+
+    Repo.query!("UPDATE student SET category = 'General' WHERE id = $1", [nvs_non_standard.id])
+
     nvs_ended =
       insert_student_with_batch!(
         nvs_batch,
@@ -124,6 +129,7 @@ defmodule Dbservice.Migrations.FixNvsCwsnStudentCategoriesTest do
     assert Repo.get!(Student, nvs_cwsn_false.id).category == "SC"
     assert Repo.get!(Student, nvs_cwsn_nil.id).category == "SC"
     assert Repo.get!(Student, nvs_blank_cat.id).category == nil
+    assert Repo.get!(Student, nvs_non_standard.id).category == "General"
     assert Repo.get!(Student, nvs_ended.id).category == "ST"
     assert Repo.get!(Student, non_nvs.id).category == "SC"
 
@@ -137,6 +143,67 @@ defmodule Dbservice.Migrations.FixNvsCwsnStudentCategoriesTest do
 
     assert Repo.get!(Student, nvs_sc.id).category == "SC"
     assert Repo.get!(Student, nvs_ews.id).category == "Gen-EWS"
+
+    %{rows: [[exists]]} =
+      Repo.query!("SELECT to_regclass($1) IS NOT NULL", [@test_backup_table])
+
+    refute exists
+  end
+
+  test "does not overwrite a row modified between snapshot and update" do
+    ensure_program!(64, "NVS")
+    nvs_batch = insert_batch!(64)
+
+    untouched =
+      insert_student_with_batch!(nvs_batch, %{physically_handicapped: true, category: "OBC"})
+
+    edited_category =
+      insert_student_with_batch!(nvs_batch, %{physically_handicapped: true, category: "SC"})
+
+    edited_cwsn =
+      insert_student_with_batch!(nvs_batch, %{physically_handicapped: true, category: "ST"})
+
+    Repo.query!(@migration.drop_backup_sql(@test_backup_table))
+    Repo.query!(@migration.create_backup_sql(@test_backup_table))
+
+    Repo.query!("UPDATE student SET category = 'Gen' WHERE id = $1", [edited_category.id])
+
+    Repo.query!("UPDATE student SET physically_handicapped = false WHERE id = $1", [
+      edited_cwsn.id
+    ])
+
+    %Postgrex.Result{num_rows: updated_count} =
+      Repo.query!(@migration.update_from_backup_sql(@test_backup_table))
+
+    assert updated_count == 1
+    assert Repo.get!(Student, untouched.id).category == "PWD-OBC"
+    assert Repo.get!(Student, edited_category.id).category == "Gen"
+    assert Repo.get!(Student, edited_cwsn.id).category == "ST"
+    assert Repo.get!(Student, edited_cwsn.id).physically_handicapped == false
+
+    Repo.query!(@migration.drop_backup_sql(@test_backup_table))
+  end
+
+  test "down restores untouched migrated rows and preserves rows edited afterwards" do
+    ensure_program!(64, "NVS")
+    nvs_batch = insert_batch!(64)
+
+    untouched =
+      insert_student_with_batch!(nvs_batch, %{physically_handicapped: true, category: "Gen-EWS"})
+
+    edited_after =
+      insert_student_with_batch!(nvs_batch, %{physically_handicapped: true, category: "SC"})
+
+    %Postgrex.Result{num_rows: 2} = run_up()
+    assert Repo.get!(Student, untouched.id).category == "PWD-EWS"
+    assert Repo.get!(Student, edited_after.id).category == "PWD-SC"
+
+    Repo.query!("UPDATE student SET category = 'PWD-ST' WHERE id = $1", [edited_after.id])
+
+    run_down()
+
+    assert Repo.get!(Student, untouched.id).category == "Gen-EWS"
+    assert Repo.get!(Student, edited_after.id).category == "PWD-ST"
 
     %{rows: [[exists]]} =
       Repo.query!("SELECT to_regclass($1) IS NOT NULL", [@test_backup_table])
