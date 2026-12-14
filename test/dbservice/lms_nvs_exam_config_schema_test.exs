@@ -1,10 +1,10 @@
 defmodule Dbservice.LmsNvsExamConfigSchemaTest do
   use Dbservice.DataCase, async: false
 
-  Code.require_file("priv/repo/migrations/20261210101453_create_lms_nvs_exam_config.exs")
+  Code.require_file("priv/repo/migrations/20261214124703_create_lms_nvs_exam_config.exs")
 
   @migration Dbservice.Repo.Migrations.CreateLmsNvsExamConfig
-  @migration_version 20_261_210_101_453
+  @migration_version 20_261_214_124_703
   @table "lms_nvs_exam_config"
   @utc_now "(now() AT TIME ZONE 'UTC'::text)"
 
