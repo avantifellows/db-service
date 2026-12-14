@@ -280,8 +280,6 @@ defmodule Dbservice.StudentExamRecordHistory do
   defp serialize_value(%Date{} = date), do: Date.to_iso8601(date)
   defp serialize_value(%NaiveDateTime{} = dt), do: NaiveDateTime.to_iso8601(dt)
   defp serialize_value(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
-  # Everything else is already JSON: numbers, strings, the `sessions_applied`
-  # list, and the `session_not_applied` map, whose keys and values are strings.
   defp serialize_value(value), do: value
 
   defp opt_string(opts, key) when is_list(opts) do

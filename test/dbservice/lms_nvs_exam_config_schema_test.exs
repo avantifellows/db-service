@@ -350,17 +350,8 @@ defmodule Dbservice.LmsNvsExamConfigSchemaTest do
   end
 
   defp insert_occurrence! do
-    suffix = System.unique_integer([:positive])
-
-    [[exam_id]] =
-      Repo.query!(
-        """
-        INSERT INTO exam (name, inserted_at, updated_at)
-        VALUES ($1, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')
-        RETURNING id
-        """,
-        ["Test Exam #{suffix}"]
-      ).rows
+    name = "Test Exam #{System.unique_integer([:positive])}"
+    %{^name => exam_id} = insert_exams!([name])
 
     [[occ_id]] =
       Repo.query!(
@@ -379,16 +370,10 @@ defmodule Dbservice.LmsNvsExamConfigSchemaTest do
     Repo.query(
       """
       INSERT INTO #{@table} (exam_occurrence_id, exam_preparing_for, visible, to_record_off, updated_by)
-      VALUES ($1, $2, $3, $4, $5)
+      VALUES ($1, $2, true, false, NULL)
       RETURNING id
       """,
-      [
-        exam_occurrence_id,
-        Keyword.get(opts, :exam_preparing_for),
-        Keyword.get(opts, :visible, true),
-        Keyword.get(opts, :to_record_off, false),
-        Keyword.get(opts, :updated_by)
-      ]
+      [exam_occurrence_id, Keyword.get(opts, :exam_preparing_for)]
     )
   end
 

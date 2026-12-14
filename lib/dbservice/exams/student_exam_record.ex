@@ -311,17 +311,18 @@ defmodule Dbservice.Exams.StudentExamRecord do
     {:error, "keys must be session numbers between 1 and #{@max_exam_session}"}
   end
 
-  # Each session takes an object holding nothing but an optional reason. A
-  # struct is a map too, so it is ruled out by name.
-  defp normalize_session_reason(entry) when is_map(entry) and not is_struct(entry) do
-    case {Map.keys(entry) -- ["reason"], Map.get(entry, "reason")} do
-      {[], nil} -> {:ok, nil}
-      {[], reason} when is_binary(reason) -> trim_session_reason(reason)
-      _ -> invalid_session_entry()
-    end
-  end
+  defp normalize_session_reason(entry) when entry == %{}, do: {:ok, nil}
 
-  defp normalize_session_reason(_entry), do: invalid_session_entry()
+  defp normalize_session_reason(%{"reason" => nil} = entry) when map_size(entry) == 1,
+    do: {:ok, nil}
+
+  defp normalize_session_reason(%{"reason" => reason} = entry)
+       when map_size(entry) == 1 and is_binary(reason),
+       do: trim_session_reason(reason)
+
+  defp normalize_session_reason(_entry) do
+    {:error, ~s(each session must be an object with only an optional "reason" string)}
+  end
 
   defp trim_session_reason(reason) do
     case String.trim(reason) do
@@ -333,10 +334,6 @@ defmodule Dbservice.Exams.StudentExamRecord do
           do: {:ok, trimmed},
           else: {:error, "reasons should be at most #{@max_reason_length} character(s)"}
     end
-  end
-
-  defp invalid_session_entry do
-    {:error, ~s(each session must be an object with only an optional "reason" string)}
   end
 
   # A sitting is either applied for or not. Checked on the row as it will be

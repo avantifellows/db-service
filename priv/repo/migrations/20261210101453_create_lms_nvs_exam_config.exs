@@ -26,9 +26,7 @@ defmodule Dbservice.Repo.Migrations.CreateLmsNvsExamConfig do
       timestamps(default: fragment("(now() AT TIME ZONE 'UTC')"), null: false)
     end
 
-    create unique_index(:lms_nvs_exam_config, [:exam_occurrence_id],
-             name: :lms_nvs_exam_config_exam_occurrence_id_index
-           )
+    create unique_index(:lms_nvs_exam_config, [:exam_occurrence_id])
 
     create constraint(
              :lms_nvs_exam_config,
@@ -54,29 +52,7 @@ defmodule Dbservice.Repo.Migrations.CreateLmsNvsExamConfig do
     """
     INSERT INTO exam_occurrence (exam_id, year, exam_session, inserted_at, updated_at)
     SELECT e.id, 2027, s.exam_session, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'
-    FROM (
-      VALUES
-        ('JEE Mains', 1),
-        ('JEE Mains', 2),
-        ('JEE Advanced', NULL::integer),
-        ('KCET', NULL::integer),
-        ('MHT CET', NULL::integer),
-        ('GUJCET', NULL::integer),
-        ('WBJEE', NULL::integer),
-        ('NEET', NULL::integer),
-        ('CA', NULL::integer),
-        ('CLAT', NULL::integer),
-        ('NDA', NULL::integer),
-        ('CUET', NULL::integer),
-        ('NIFTEE', NULL::integer),
-        ('NCHMJEE', NULL::integer),
-        ('NEST', NULL::integer)
-    ) AS s(exam_name, exam_session)
-    JOIN (
-      SELECT DISTINCT ON (name) id, name
-      FROM exam
-      ORDER BY name, id
-    ) e ON e.name = s.exam_name
+    #{seed_exams_from_sql()}
     ON CONFLICT (exam_id, year, COALESCE(exam_session, 0)) DO NOTHING
     """
   end
@@ -100,6 +76,17 @@ defmodule Dbservice.Repo.Migrations.CreateLmsNvsExamConfig do
       false,
       now() AT TIME ZONE 'UTC',
       now() AT TIME ZONE 'UTC'
+    #{seed_exams_from_sql()}
+    JOIN exam_occurrence eo
+      ON eo.exam_id = e.id
+     AND eo.year = 2027
+     AND COALESCE(eo.exam_session, 0) = COALESCE(s.exam_session, 0)
+    ON CONFLICT (exam_occurrence_id) DO NOTHING
+    """
+  end
+
+  defp seed_exams_from_sql do
+    """
     FROM (
       VALUES
         ('JEE Mains', 1, 'Engineering'),
@@ -123,11 +110,7 @@ defmodule Dbservice.Repo.Migrations.CreateLmsNvsExamConfig do
       FROM exam
       ORDER BY name, id
     ) e ON e.name = s.exam_name
-    JOIN exam_occurrence eo
-      ON eo.exam_id = e.id
-     AND eo.year = 2027
-     AND COALESCE(eo.exam_session, 0) = COALESCE(s.exam_session, 0)
-    ON CONFLICT (exam_occurrence_id) DO NOTHING
     """
+    |> String.trim_trailing()
   end
 end

@@ -6,7 +6,10 @@ defmodule Dbservice.StudentExamRecordsTest do
 
   import Dbservice.UsersFixtures
 
-  # Both blocks hang their record on a student and an exam of their own.
+  setup do
+    record_attrs()
+  end
+
   defp record_attrs do
     {_user, student} = student_fixture()
     {:ok, exam} = Dbservice.Exams.create_exam(%{name: "JEE Main #{System.unique_integer()}"})
@@ -20,11 +23,14 @@ defmodule Dbservice.StudentExamRecordsTest do
     }
   end
 
-  describe "student exam details" do
-    setup do
-      record_attrs()
-    end
+  defp not_applied_attrs(attrs, extra \\ %{}) do
+    attrs
+    |> Map.delete(:application_number)
+    |> Map.put(:application_status, "not_applied")
+    |> Map.merge(extra)
+  end
 
+  describe "student exam details" do
     test "create_student_exam_record/1 stores the exam contact details", %{attrs: attrs} do
       assert {:ok,
               %StudentExamRecord{
@@ -142,10 +148,6 @@ defmodule Dbservice.StudentExamRecordsTest do
   end
 
   describe "sessions applied" do
-    setup do
-      record_attrs()
-    end
-
     test "create_student_exam_record/1 stores the sittings applied for", %{attrs: attrs} do
       assert {:ok, %StudentExamRecord{sessions_applied: [1, 2]}} =
                StudentExamRecords.create_student_exam_record(
@@ -186,10 +188,6 @@ defmodule Dbservice.StudentExamRecordsTest do
   end
 
   describe "application password ciphertext" do
-    setup do
-      record_attrs()
-    end
-
     @ciphertext "AQICAHhEeGFtcGxlLWttcy1jaXBoZXJ0ZXh0Lw+="
 
     test "create_student_exam_record/1 stores the ciphertext without plaintext", %{attrs: attrs} do
@@ -308,10 +306,6 @@ defmodule Dbservice.StudentExamRecordsTest do
   end
 
   describe "application status" do
-    setup do
-      record_attrs()
-    end
-
     test "a new row is applied unless it says otherwise", %{attrs: attrs} do
       assert {:ok, %StudentExamRecord{application_status: "applied"} = record} =
                StudentExamRecords.create_student_exam_record(attrs)
@@ -345,8 +339,7 @@ defmodule Dbservice.StudentExamRecordsTest do
       for blank <- [:omit, nil, "", "   "] do
         attrs =
           attrs
-          |> Map.delete(:application_number)
-          |> Map.put(:application_status, "not_applied")
+          |> not_applied_attrs()
           |> then(&if(blank == :omit, do: &1, else: Map.put(&1, :application_number, blank)))
 
         assert {:ok, %StudentExamRecord{application_status: "not_applied"} = record} =
@@ -369,8 +362,7 @@ defmodule Dbservice.StudentExamRecordsTest do
     test "a not-applied row refuses sessions sent with it, but takes an empty list", %{
       attrs: attrs
     } do
-      not_applied =
-        attrs |> Map.delete(:application_number) |> Map.put(:application_status, "not_applied")
+      not_applied = not_applied_attrs(attrs)
 
       assert {:error, changeset} =
                StudentExamRecords.create_student_exam_record(
@@ -390,11 +382,7 @@ defmodule Dbservice.StudentExamRecordsTest do
       # The other half of the same rule: sessions cannot arrive on, or stay
       # on, a row that says the student did not apply.
       {:ok, not_applied} =
-        StudentExamRecords.create_student_exam_record(
-          attrs
-          |> Map.delete(:application_number)
-          |> Map.put(:application_status, "not_applied")
-        )
+        StudentExamRecords.create_student_exam_record(not_applied_attrs(attrs))
 
       assert {:error, changeset} =
                StudentExamRecords.update_student_exam_record(not_applied, %{sessions_applied: [1]})
@@ -431,11 +419,7 @@ defmodule Dbservice.StudentExamRecordsTest do
       end
 
       {:ok, not_applied} =
-        StudentExamRecords.create_student_exam_record(
-          attrs
-          |> Map.delete(:application_number)
-          |> Map.put(:application_status, "not_applied")
-        )
+        StudentExamRecords.create_student_exam_record(not_applied_attrs(attrs))
 
       # On an update too: a blank must not flip the row to the column default.
       for blank <- [nil, "", "   "] do
@@ -465,8 +449,7 @@ defmodule Dbservice.StudentExamRecordsTest do
     end
 
     test "trims the reason and stores a blank one as nil", %{attrs: attrs} do
-      not_applied =
-        attrs |> Map.delete(:application_number) |> Map.put(:application_status, "not_applied")
+      not_applied = not_applied_attrs(attrs)
 
       assert {:ok, %StudentExamRecord{not_applied_reason: "Fee not paid"}} =
                StudentExamRecords.create_student_exam_record(
@@ -482,8 +465,7 @@ defmodule Dbservice.StudentExamRecordsTest do
     end
 
     test "caps the reason at 1000 characters", %{attrs: attrs} do
-      not_applied =
-        attrs |> Map.delete(:application_number) |> Map.put(:application_status, "not_applied")
+      not_applied = not_applied_attrs(attrs)
 
       assert {:ok, %StudentExamRecord{}} =
                StudentExamRecords.create_student_exam_record(
@@ -545,9 +527,7 @@ defmodule Dbservice.StudentExamRecordsTest do
     } do
       {:ok, record} =
         StudentExamRecords.create_student_exam_record(
-          attrs
-          |> Map.delete(:application_number)
-          |> Map.merge(%{application_status: "not_applied", not_applied_reason: "Fee not paid"})
+          not_applied_attrs(attrs, %{not_applied_reason: "Fee not paid"})
         )
 
       assert {:error, changeset} =
@@ -574,9 +554,7 @@ defmodule Dbservice.StudentExamRecordsTest do
     } do
       {:ok, not_applied} =
         StudentExamRecords.create_student_exam_record(
-          attrs
-          |> Map.delete(:application_number)
-          |> Map.merge(%{application_status: "not_applied", not_applied_reason: "Fee not paid"})
+          not_applied_attrs(attrs, %{not_applied_reason: "Fee not paid"})
         )
 
       # A number alone does not turn the row into an application.
@@ -608,10 +586,6 @@ defmodule Dbservice.StudentExamRecordsTest do
   end
 
   describe "sessions not applied for" do
-    setup do
-      record_attrs()
-    end
-
     test "one row holds a session applied for beside one that is not", %{attrs: attrs} do
       assert {:ok, %StudentExamRecord{} = record} =
                StudentExamRecords.create_student_exam_record(
@@ -652,10 +626,7 @@ defmodule Dbservice.StudentExamRecordsTest do
     test "every session not applied for sits on a not-applied row", %{attrs: attrs} do
       assert {:ok, %StudentExamRecord{application_status: "not_applied"} = record} =
                StudentExamRecords.create_student_exam_record(
-                 attrs
-                 |> Map.delete(:application_number)
-                 |> Map.merge(%{
-                   application_status: "not_applied",
+                 not_applied_attrs(attrs, %{
                    session_not_applied: %{
                      "1" => %{"reason" => "Fee not paid"},
                      "2" => %{"reason" => nil}
@@ -850,17 +821,6 @@ defmodule Dbservice.StudentExamRecordsTest do
   end
 
   describe "upsert_student_exam_record/2" do
-    setup do
-      record_attrs()
-    end
-
-    defp not_applied_attrs(attrs, extra \\ %{}) do
-      attrs
-      |> Map.delete(:application_number)
-      |> Map.put(:application_status, "not_applied")
-      |> Map.merge(extra)
-    end
-
     defp rows_for(attrs) do
       StudentExamRecord
       |> where([r], r.student_id == ^attrs.student_id and r.exam_id == ^attrs.exam_id)

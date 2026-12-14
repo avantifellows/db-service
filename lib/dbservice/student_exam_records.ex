@@ -138,36 +138,20 @@ defmodule Dbservice.StudentExamRecords do
   end
 
   @doc """
-  Creates the record a `POST /api/student-exam-record` describes, or updates
-  the one it already describes. Returns `{:ok, {:created, record}}` or
-  `{:ok, {:updated, record}}`.
+  Creates or updates a student exam record for `POST /api/student-exam-record`.
+  Returns `{:ok, {:created, record}}` or `{:ok, {:updated, record}}`.
 
-  Which existing row a request means depends on what it carries:
-
-    * "not_applied" has no application number to go by, so it means the
-      student's row for that exam and `exam_year` (a missing year matches a row
-      with no year). That row is updated whatever its status, so marking an
-      applied student "not applied" flips their row instead of adding a second.
-    * "applied" (or no status, which is "applied") with an application number
-      means the student's row with that number, compared trimmed and
-      case-insensitively (the oldest, should there be several). Failing that,
-      it claims a "not_applied" row for the same exam and year, so a student
-      first recorded as not applied is not left with two rows. An applied row
-      with a different number is a different application and is left alone.
-    * "applied" without an application number matches nothing and is refused
-      by the changeset, as it always was.
-
-  An update changes only the fields the request carries, as a PATCH does, with
-  two exceptions: a request that names no status is "applied", whatever the row
-  it lands on says; and an applied request that claims a "not_applied" row
-  without sending `session_not_applied` drops from the row's
-  `session_not_applied` the sittings it now applies for, rather than being
-  refused for contradicting an answer it never gave.
-
-  The lookup and the write share one transaction. A per-student advisory lock
-  serialises the lookups, so two saves for a student who has no row yet cannot
-  both find nothing and both insert; the matched row is read `FOR UPDATE`, so
-  it is the row as it stands once any concurrent PATCH has committed.
+    * `"not_applied"` matches the student's row for `{exam_id, exam_year}` (nil
+      matches nil) regardless of status, preferring an existing `"not_applied"` row.
+    * `"applied"` (or omitted status) with an `application_number` matches the
+      oldest row with the same number (trimmed, case-insensitive), falling back
+      to a `"not_applied"` row for `{exam_id, exam_year}`. Without a number, it
+      matches nothing and fails changeset validation.
+    * Updates behave like PATCH, except an omitted status sets `"applied"` and
+      claiming a `"not_applied"` row without sending `session_not_applied` drops
+      any newly applied sessions from it.
+    * Lookup and write share one transaction under a per-student advisory lock
+      and `FOR UPDATE` row lock to serialize concurrent upserts and PATCHes.
   """
   def upsert_student_exam_record(attrs, opts \\ []) do
     history_opts = StudentExamRecordHistory.merge_opts(attrs, opts)
