@@ -4,6 +4,7 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
   import Ecto.Query
 
   alias Dbservice.EnrollmentRecords.EnrollmentRecord
+  alias Dbservice.G10Boards
   alias Dbservice.Grades.Grade
   alias Dbservice.Groups.Group
   alias Dbservice.LmsStudentRegistrationMode
@@ -747,7 +748,7 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
   end
 
   describe "PATCH /api/lms/students/:student_id/update-with-enrollments" do
-    test "rejects annual family income for a phone-mode cohort edit even when blank", %{
+    test "allows annual family income for a phone-mode cohort edit and records audit", %{
       conn: conn
     } do
       :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
@@ -760,7 +761,8 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
       {user, student} =
         insert_enrolled_student!(school, grade, batch, %{
           student_id: "9456591269",
-          g10_roll_no: nil
+          g10_roll_no: nil,
+          annual_family_income: nil
         })
 
       enable_students = insert_auth_group!("EnableStudents")
@@ -775,18 +777,22 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
           "program_id" => 64,
           "academic_year" => "2026-2027",
           "start_date" => "2026-07-01",
-          "annual_family_income" => nil
+          "annual_family_income" => "Less than Rs. 1,00,000"
         })
 
-      response = json_response(conn, 422)
-      assert response["error"]["code"] == "locked_fields"
-      assert response["error"]["fields"] == ["annual_family_income"]
+      response = json_response(conn, 200)
+      assert response["changed_fields"] == ["annual_family_income"]
+      assert Repo.get!(Student, student.id).annual_family_income == "Less than Rs. 1,00,000"
       assert Users.get_user!(user.id).phone == "9456591269"
       assert Repo.get!(Student, student.id).student_id == "9456591269"
-      assert Repo.aggregate(Dbservice.LmsStudentWriteAudit, :count, :id) == 0
+
+      assert only_audit_changed_values()["annual_family_income"] == %{
+               "old" => nil,
+               "new" => "Less than Rs. 1,00,000"
+             }
     end
 
-    test "rejects every deferred identifier in phone mode before writes or audit", %{
+    test "rejects still-locked fields in phone mode before writes or audit", %{
       conn: conn
     } do
       :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
@@ -809,8 +815,7 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
 
       for {field, value} <- [
             {"pen_number", nil},
-            {"g10_roll_no", "  "},
-            {"annual_family_income", nil}
+            {"g10_roll_no", "  "}
           ] do
         conn =
           lms_update(recycle(conn), student.id, %{
@@ -3541,6 +3546,549 @@ defmodule DbserviceWeb.LmsStudentUpdateControllerTest do
       assert response["error"]["code"] == "invalid_pincode"
       assert Users.get_user!(user.id).pincode == stored
       assert Repo.aggregate(Dbservice.LmsStudentWriteAudit, :count, :id) == 0
+    end
+  end
+
+  describe "PATCH /api/lms/students/:student_id/update-with-enrollments (NVS #645 fields)" do
+    test "accepts active g10_boards codes and Others, and rejects aliases, full names, unknown, and inactive boards",
+         %{conn: conn} do
+      for mode <- ["phone", "approved"] do
+        :ok = LmsStudentRegistrationMode.put_test_active_mode(mode)
+        on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+
+        school = insert_school!(%{code: "JNV_#{mode}", udise_code: "12345678901"})
+        grade = insert_grade!(11)
+        batch = insert_nvs_batch!(11, "engineering")
+
+        {_user, student} =
+          insert_enrolled_student!(school, grade, batch, %{
+            student_id: "20281234#{if mode == "phone", do: "5671", else: "5672"}",
+            apaar_id: nil,
+            g10_board: nil,
+            g10_roll_no: "12345678"
+          })
+
+        base_params = %{
+          "registration_mode" => mode,
+          "actor" => actor(),
+          "school" => %{"code" => school.code, "udise_code" => school.udise_code},
+          "program_id" => 64,
+          "academic_year" => "2026-2027",
+          "start_date" => "2026-07-01"
+        }
+
+        for {submitted, stored} <- [
+              {"CBSE", "CBSE"},
+              {" PSEB ", "PSEB"},
+              {"BSE Odisha", "BSE Odisha"},
+              {"Punjab Open School", "Punjab Open School"},
+              {"Others", nil}
+            ] do
+          conn =
+            lms_update(recycle(conn), student.id, Map.put(base_params, "g10_board", submitted))
+
+          assert json_response(conn, 200)["status"] == "updated"
+          assert Repo.get!(Student, student.id).g10_board == stored
+        end
+
+        for bad_board <- [
+              "ICSE",
+              "Central Board of Secondary Education",
+              "Made Up Board",
+              "",
+              nil
+            ] do
+          conn =
+            lms_update(recycle(conn), student.id, Map.put(base_params, "g10_board", bad_board))
+
+          response = json_response(conn, 422)
+          assert response["error"]["code"] == "invalid_g10_board"
+          assert response["error"]["message"] == "Grade 10 Board must be one of the listed boards"
+          assert response["error"]["fields"] == ["g10_board"]
+        end
+
+        pseb = G10Boards.get_g10_board_by_code("PSEB")
+        {:ok, inactive_pseb} = G10Boards.update_g10_board(pseb, %{is_active: false})
+
+        conn = lms_update(recycle(conn), student.id, Map.put(base_params, "g10_board", "PSEB"))
+        response = json_response(conn, 422)
+        assert response["error"]["code"] == "invalid_g10_board"
+        assert response["error"]["message"] == "Grade 10 Board must be one of the listed boards"
+        assert response["error"]["fields"] == ["g10_board"]
+
+        {:ok, _} = G10Boards.update_g10_board(inactive_pseb, %{is_active: true})
+      end
+    end
+
+    test "applies non-CBSE roll number rule to listed non-CBSE boards on update", %{conn: conn} do
+      use_test_registration_mode!("approved")
+
+      school = insert_school!()
+      grade = insert_grade!(11)
+      batch = insert_nvs_batch!(11, "engineering")
+
+      {_user, student} =
+        insert_enrolled_student!(school, grade, batch, %{
+          g10_board: "CBSE",
+          g10_roll_no: "01234567"
+        })
+
+      conn =
+        lms_update(conn, student.id, %{
+          "actor" => actor(),
+          "school" => %{"code" => school.code, "udise_code" => school.udise_code},
+          "program_id" => 64,
+          "academic_year" => "2026-2027",
+          "start_date" => "2026-07-01",
+          "g10_board" => "PSEB"
+        })
+
+      response = json_response(conn, 422)
+      assert response["error"]["code"] == "invalid_g10_roll_for_board"
+      assert response["error"]["fields"] == ["g10_board"]
+    end
+
+    test "validates, canonicalizes, stores, and audits Grade 10 Maths and Science percentages", %{
+      conn: conn
+    } do
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+
+      school = insert_school!()
+      grade = insert_grade!(11)
+      batch = insert_nvs_batch!(11, "engineering")
+
+      {_user, student} =
+        insert_enrolled_student!(school, grade, batch, %{
+          percentage_in_grade_10_math: nil,
+          percentage_in_grade_10_science: nil
+        })
+
+      base_params = %{
+        "registration_mode" => "phone",
+        "actor" => actor(),
+        "school" => %{"code" => school.code, "udise_code" => school.udise_code},
+        "program_id" => 64,
+        "academic_year" => "2026-2027",
+        "start_date" => "2026-07-01"
+      }
+
+      conn =
+        lms_update(
+          conn,
+          student.id,
+          Map.merge(base_params, %{
+            "percentage_in_grade_10_math" => "085",
+            "percentage_in_grade_10_science" => 100
+          })
+        )
+
+      response = json_response(conn, 200)
+
+      assert response["changed_fields"] == [
+               "percentage_in_grade_10_math",
+               "percentage_in_grade_10_science"
+             ]
+
+      updated = Repo.get!(Student, student.id)
+      assert updated.percentage_in_grade_10_math == "85"
+      assert updated.percentage_in_grade_10_science == "100"
+
+      changed_values = only_audit_changed_values()
+      assert changed_values["percentage_in_grade_10_math"] == %{"old" => nil, "new" => "85"}
+      assert changed_values["percentage_in_grade_10_science"] == %{"old" => nil, "new" => "100"}
+
+      # Sending canonical equivalent produces no new audit row
+      conn =
+        lms_update(
+          recycle(conn),
+          student.id,
+          Map.put(base_params, "percentage_in_grade_10_math", 85)
+        )
+
+      response = json_response(conn, 200)
+      assert response["changed_fields"] == []
+      assert response["audit_id"] == nil
+      assert Repo.aggregate(Dbservice.LmsStudentWriteAudit, :count, :id) == 1
+
+      # Boundary 0 and plain string "85"
+      conn =
+        lms_update(
+          recycle(conn),
+          student.id,
+          Map.merge(base_params, %{
+            "percentage_in_grade_10_math" => 0,
+            "percentage_in_grade_10_science" => "85"
+          })
+        )
+
+      assert json_response(conn, 200)["status"] == "updated"
+      updated = Repo.get!(Student, student.id)
+      assert updated.percentage_in_grade_10_math == "0"
+      assert updated.percentage_in_grade_10_science == "85"
+
+      # Reject invalid values for both fields, including blank and nil
+      for {field, subject} <- [
+            {"percentage_in_grade_10_math", "Maths"},
+            {"percentage_in_grade_10_science", "Science"}
+          ],
+          bad <- ["100.5", "85.0", "-1", "101", "abc", "", nil, "8 5", "+85", -1, 101] do
+        conn = lms_update(recycle(conn), student.id, Map.put(base_params, field, bad))
+        response = json_response(conn, 422)
+
+        assert response["error"]["message"] ==
+                 "Grade 10 % in #{subject} must be a whole number from 0 to 100"
+
+        assert response["error"]["fields"] == [field]
+      end
+    end
+
+    test "accepts Grade 10 % for JNV NVS (program 64) and refuses it as unsupported for non-NVS programs",
+         %{conn: conn} do
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+
+      school = insert_school!()
+      grade = insert_grade!(11)
+      nvs_batch = insert_nvs_batch!(11, "engineering")
+      centre_batch = insert_program_batch!(7, 11, "engineering")
+
+      {user, student} =
+        insert_enrolled_student!(school, grade, nvs_batch, %{
+          percentage_in_grade_10_math: nil,
+          percentage_in_grade_10_science: nil
+        })
+
+      insert_active_centre!(school, 7)
+      insert_enrollment!(user.id, centre_batch.id, "batch")
+      ensure_group_user!(user.id, "batch", centre_batch.id)
+
+      # Non-NVS program refuses both fields with the same unsupported_fields error as main
+      conn =
+        lms_update(conn, student.id, %{
+          "registration_mode" => "phone",
+          "actor" => actor(),
+          "school" => %{"code" => school.code, "udise_code" => school.udise_code},
+          "program_id" => 7,
+          "academic_year" => "2026-2027",
+          "start_date" => "2026-07-01",
+          "percentage_in_grade_10_math" => "88",
+          "percentage_in_grade_10_science" => "91"
+        })
+
+      response = json_response(conn, 422)
+      assert response["error"]["code"] == "unsupported_fields"
+      assert response["error"]["message"] == "Unsupported fields cannot be updated"
+
+      assert response["error"]["fields"] == [
+               "percentage_in_grade_10_math",
+               "percentage_in_grade_10_science"
+             ]
+
+      assert Repo.get!(Student, student.id).percentage_in_grade_10_math == nil
+      assert Repo.get!(Student, student.id).percentage_in_grade_10_science == nil
+      assert Repo.aggregate(Dbservice.LmsStudentWriteAudit, :count, :id) == 0
+
+      # JNV NVS program accepts both fields
+      conn =
+        lms_update(recycle(conn), student.id, %{
+          "registration_mode" => "phone",
+          "actor" => actor(),
+          "school" => %{"code" => school.code, "udise_code" => school.udise_code},
+          "program_id" => 64,
+          "academic_year" => "2026-2027",
+          "start_date" => "2026-07-01",
+          "percentage_in_grade_10_math" => "88",
+          "percentage_in_grade_10_science" => "91"
+        })
+
+      assert json_response(conn, 200)["changed_fields"] == [
+               "percentage_in_grade_10_math",
+               "percentage_in_grade_10_science"
+             ]
+
+      updated = Repo.get!(Student, student.id)
+      assert updated.percentage_in_grade_10_math == "88"
+      assert updated.percentage_in_grade_10_science == "91"
+    end
+
+    test "handles CWSN answered for the first time when stored physically_handicapped is NULL", %{
+      conn: conn
+    } do
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+
+      school = insert_school!()
+      grade = insert_grade!(11)
+      batch = insert_nvs_batch!(11, "engineering")
+      insert_active_centre!(school, batch.program_id)
+
+      enroll_cwsn_student = fn student_id, category ->
+        {user, student} =
+          Dbservice.UsersFixtures.student_fixture(%{
+            student_id: student_id,
+            status: "enrolled",
+            apaar_id: nil,
+            g10_board: nil,
+            g10_roll_no: nil,
+            physically_handicapped: nil,
+            category: category,
+            stream: "engineering",
+            grade_id: grade.id,
+            g12_graduating_year: 2028
+          })
+
+        insert_enrollment!(user.id, school.id, "school")
+        insert_enrollment!(user.id, grade.id, "grade")
+        insert_enrollment!(user.id, batch.id, "batch")
+        ensure_group_user!(user.id, "school", school.id)
+        ensure_group_user!(user.id, "grade", grade.id)
+        ensure_group_user!(user.id, "batch", batch.id)
+        student
+      end
+
+      base_params = %{
+        "registration_mode" => "phone",
+        "actor" => actor(),
+        "school" => %{"code" => school.code, "udise_code" => school.udise_code},
+        "program_id" => 64,
+        "academic_year" => "2026-2027",
+        "start_date" => "2026-07-01"
+      }
+
+      # 1. category SC + {false, "SC"} -> saved
+      s1 = enroll_cwsn_student.("202800000001", "SC")
+
+      conn =
+        lms_update(
+          conn,
+          s1.id,
+          Map.merge(base_params, %{"physically_handicapped" => false, "category" => "SC"})
+        )
+
+      assert json_response(conn, 200)["status"] == "updated"
+      s1 = Repo.get!(Student, s1.id)
+      assert s1.physically_handicapped == false
+      assert s1.category == "SC"
+
+      # 2. category SC + {true, "PWD-SC"} -> saved
+      s2 = enroll_cwsn_student.("202800000002", "SC")
+
+      conn =
+        lms_update(
+          recycle(conn),
+          s2.id,
+          Map.merge(base_params, %{"physically_handicapped" => true, "category" => "PWD-SC"})
+        )
+
+      assert json_response(conn, 200)["status"] == "updated"
+      s2 = Repo.get!(Student, s2.id)
+      assert s2.physically_handicapped == true
+      assert s2.category == "PWD-SC"
+
+      # 3a. stored category PWD-SC + {true, "PWD-SC"} -> saved
+      s3 = enroll_cwsn_student.("202800000003", "PWD-SC")
+
+      conn =
+        lms_update(
+          recycle(conn),
+          s3.id,
+          Map.merge(base_params, %{"physically_handicapped" => true, "category" => "PWD-SC"})
+        )
+
+      assert json_response(conn, 200)["status"] == "updated"
+      s3 = Repo.get!(Student, s3.id)
+      assert s3.physically_handicapped == true
+      assert s3.category == "PWD-SC"
+
+      # 3b. stored category PWD-SC + {false, "SC"} -> saved
+      s4 = enroll_cwsn_student.("202800000004", "PWD-SC")
+
+      conn =
+        lms_update(
+          recycle(conn),
+          s4.id,
+          Map.merge(base_params, %{"physically_handicapped" => false, "category" => "SC"})
+        )
+
+      assert json_response(conn, 200)["status"] == "updated"
+      s4 = Repo.get!(Student, s4.id)
+      assert s4.physically_handicapped == false
+      assert s4.category == "SC"
+
+      # 4. mismatched pair (true + SC) -> 422 invalid_category_pair
+      s5 = enroll_cwsn_student.("202800000005", "SC")
+
+      conn =
+        lms_update(
+          recycle(conn),
+          s5.id,
+          Map.merge(base_params, %{"physically_handicapped" => true, "category" => "SC"})
+        )
+
+      response = json_response(conn, 422)
+      assert response["error"]["code"] == "invalid_category_pair"
+      assert Repo.get!(Student, s5.id).physically_handicapped == nil
+
+      # 5. unrelated field only (g10_board) -> saved, CWSN stays NULL
+      conn =
+        lms_update(
+          recycle(conn),
+          s5.id,
+          Map.put(base_params, "g10_board", "CBSE")
+        )
+
+      assert json_response(conn, 200)["status"] == "updated"
+      s5 = Repo.get!(Student, s5.id)
+      assert s5.g10_board == "CBSE"
+      assert s5.physically_handicapped == nil
+    end
+
+    test "keeps production-LMS-shaped phone-mode update requests working unchanged", %{conn: conn} do
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+
+      school = insert_school!()
+      grade = insert_grade!(11)
+      batch = insert_nvs_batch!(11, "engineering")
+
+      {_user, student} =
+        insert_enrolled_student!(school, grade, batch, %{
+          g10_board: nil,
+          g10_roll_no: nil
+        })
+
+      base_params = %{
+        "registration_mode" => "phone",
+        "actor" => actor(),
+        "school" => %{"code" => school.code, "udise_code" => school.udise_code},
+        "program_id" => 64,
+        "academic_year" => "2026-2027",
+        "start_date" => "2026-07-01"
+      }
+
+      conn =
+        lms_update(
+          conn,
+          student.id,
+          Map.merge(base_params, %{"first_name" => "Meera", "g10_board" => "CBSE"})
+        )
+
+      assert json_response(conn, 200)["changed_fields"] == ["first_name", "g10_board"]
+      assert Repo.get!(Student, student.id).g10_board == "CBSE"
+
+      conn =
+        lms_update(
+          recycle(conn),
+          student.id,
+          Map.put(base_params, "g10_board", "Others")
+        )
+
+      assert json_response(conn, 200)["changed_fields"] == ["g10_board"]
+      assert Repo.get!(Student, student.id).g10_board == nil
+    end
+
+    test "keeps production-LMS-shaped phone-mode update requests working for a phone-registered cohort student",
+         %{conn: conn} do
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+
+      school = insert_school!()
+      grade = insert_grade!(11)
+      batch = insert_nvs_batch!(11, "engineering")
+
+      {user, student} =
+        insert_enrolled_student!(school, grade, batch, %{
+          student_id: "9456591269",
+          g10_board: "CBSE",
+          g10_roll_no: nil,
+          pen_number: nil,
+          percentage_in_grade_10_math: nil,
+          percentage_in_grade_10_science: nil
+        })
+
+      {:ok, user} = Users.update_user(user, %{phone: "9456591269", first_name: "Asha"})
+      enable_students = insert_auth_group!("EnableStudents")
+      ensure_group_user!(user.id, "auth_group", enable_students.id)
+      insert_enrollment!(user.id, enable_students.id, "auth_group")
+
+      base_params = %{
+        "registration_mode" => "phone",
+        "actor" => actor(),
+        "school" => %{"code" => school.code, "udise_code" => school.udise_code},
+        "program_id" => 64,
+        "academic_year" => "2026-2027",
+        "start_date" => "2026-07-01"
+      }
+
+      # Production-shaped payload: change g10_board CBSE -> Others plus one ordinary profile field
+      conn =
+        lms_update(
+          conn,
+          student.id,
+          Map.merge(base_params, %{"first_name" => "Meera", "g10_board" => "Others"})
+        )
+
+      response = json_response(conn, 200)
+      assert response["status"] == "updated"
+      assert response["student_pk_id"] == student.id
+      assert response["changed_fields"] == ["first_name", "g10_board"]
+      assert is_integer(response["audit_id"])
+
+      updated_user = Users.get_user!(user.id)
+      updated_student = Repo.get!(Student, student.id)
+      assert updated_user.first_name == "Meera"
+      assert updated_user.phone == "9456591269"
+      assert updated_student.student_id == "9456591269"
+      assert updated_student.g10_board == nil
+      assert updated_student.percentage_in_grade_10_math == nil
+      assert updated_student.percentage_in_grade_10_science == nil
+
+      audit = Repo.get!(Dbservice.LmsStudentWriteAudit, response["audit_id"])
+      assert audit.action == "student_update"
+      assert audit.school_code == school.code
+      assert audit.school_udise_code == school.udise_code
+      assert audit.program_id == 64
+
+      assert audit.affected_identifiers == %{
+               "student_pk_id" => student.id,
+               "user_id" => user.id,
+               "student_id" => "9456591269",
+               "pen_number" => nil,
+               "apaar_id" => student.apaar_id,
+               "g10_roll_no" => nil
+             }
+
+      assert audit.changed_values == %{
+               "first_name" => %{"old" => "Asha", "new" => "Meera"},
+               "g10_board" => %{"old" => "CBSE", "new" => nil}
+             }
+
+      # Switch back Others (nil) -> CBSE with another ordinary profile field
+      conn =
+        lms_update(
+          recycle(conn),
+          student.id,
+          Map.merge(base_params, %{"father_name" => "Suresh", "g10_board" => "CBSE"})
+        )
+
+      second_response = json_response(conn, 200)
+      assert second_response["status"] == "updated"
+      assert second_response["student_pk_id"] == student.id
+      assert second_response["changed_fields"] == ["father_name", "g10_board"]
+      assert is_integer(second_response["audit_id"])
+
+      updated_student = Repo.get!(Student, student.id)
+      assert updated_student.father_name == "Suresh"
+      assert updated_student.g10_board == "CBSE"
+      assert updated_student.student_id == "9456591269"
+
+      second_audit = Repo.get!(Dbservice.LmsStudentWriteAudit, second_response["audit_id"])
+
+      assert second_audit.changed_values == %{
+               "father_name" => %{"old" => student.father_name, "new" => "Suresh"},
+               "g10_board" => %{"old" => nil, "new" => "CBSE"}
+             }
     end
   end
 

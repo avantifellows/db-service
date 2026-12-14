@@ -7,6 +7,7 @@ defmodule Dbservice.LmsStudentIngestion do
   alias Dbservice.Batches.Batch
   alias Dbservice.DataImport.StudentEnrollment
   alias Dbservice.EnrollmentRecords.EnrollmentRecord
+  alias Dbservice.G10Boards
   alias Dbservice.Grades.Grade
   alias Dbservice.Grades
   alias Dbservice.Groups
@@ -42,15 +43,23 @@ defmodule Dbservice.LmsStudentIngestion do
     category
     physically_handicapped
     g10_board
+    percentage_in_grade_10_math
+    percentage_in_grade_10_science
     board_stream
     stream
     father_name
     phone
+    annual_family_income
     student_id
     tshirt_size
     track_pant_size
   )
-  @phone_restricted_row_keys ~w(pen_number g10_roll_no annual_family_income)
+  @phone_restricted_row_keys ~w(pen_number g10_roll_no)
+  @g10_percentage_fields ~w(percentage_in_grade_10_math percentage_in_grade_10_science)
+  @g10_percentage_labels %{
+    "percentage_in_grade_10_math" => "Maths",
+    "percentage_in_grade_10_science" => "Science"
+  }
   # Mirrors the student_tshirt_size_check / student_track_pant_size_check constraints. A
   # blank size is "not collected yet", so only a present-but-unsupported value is rejected.
   @uniform_size_fields ~w(tshirt_size track_pant_size)
@@ -238,6 +247,7 @@ defmodule Dbservice.LmsStudentIngestion do
          :ok <- validate_academic_year(row),
          :ok <- validate_batch(row, program_id),
          :ok <- validate_phone_g10_board(row),
+         :ok <- validate_g10_percentages(row),
          :ok <- validate_uniform_sizes(row),
          :ok <- validate_phone_profile(row),
          {:ok, _existing} <- validate_phone_identifier_match(row, school) do
@@ -256,6 +266,11 @@ defmodule Dbservice.LmsStudentIngestion do
     gender = normalize_gender(row["gender"])
     date_of_birth = normalize_date_of_birth(row["date_of_birth"])
     g10_board = normalize_g10_board(row["g10_board"])
+    percentage_in_grade_10_math = normalize_g10_percentage(row["percentage_in_grade_10_math"])
+
+    percentage_in_grade_10_science =
+      normalize_g10_percentage(row["percentage_in_grade_10_science"])
+
     stream = normalize_stream(row["stream"])
     graduating_year = g12_graduating_year(grade, academic_year)
 
@@ -272,6 +287,8 @@ defmodule Dbservice.LmsStudentIngestion do
       "category" => row["category"],
       "physically_handicapped" => row["physically_handicapped"],
       "g10_board" => g10_board,
+      "percentage_in_grade_10_math" => percentage_in_grade_10_math,
+      "percentage_in_grade_10_science" => percentage_in_grade_10_science,
       "board_stream" => row["board_stream"],
       "stream" => stream,
       "father_name" => normalize_name(row["father_name"]),
@@ -293,9 +310,12 @@ defmodule Dbservice.LmsStudentIngestion do
       "category" => row["category"],
       "physically_handicapped" => row["physically_handicapped"],
       "g10_board" => g10_board,
+      "percentage_in_grade_10_math" => percentage_in_grade_10_math,
+      "percentage_in_grade_10_science" => percentage_in_grade_10_science,
       "board_stream" => row["board_stream"],
       "stream" => stream,
       "father_name" => normalize_name(row["father_name"]),
+      "annual_family_income" => row["annual_family_income"],
       "g12_graduating_year" => graduating_year,
       "tshirt_size" => row["tshirt_size"],
       "track_pant_size" => row["track_pant_size"],
@@ -380,12 +400,12 @@ defmodule Dbservice.LmsStudentIngestion do
   defp validate_phone_g10_board(row) do
     case row["g10_board"] do
       board when is_binary(board) ->
-        if String.trim(board) in ["CBSE", "Others"],
+        if valid_g10_board_value?(String.trim(board)),
           do: :ok,
-          else: {:error, "Grade 10 Board must be CBSE or Others"}
+          else: {:error, "Grade 10 Board must be one of the listed boards"}
 
       _ ->
-        {:error, "Grade 10 Board must be CBSE or Others"}
+        {:error, "Grade 10 Board must be one of the listed boards"}
     end
   end
 
@@ -512,6 +532,7 @@ defmodule Dbservice.LmsStudentIngestion do
          :ok <- validate_pen(row),
          :ok <- validate_g10_board(row),
          :ok <- validate_g10_roll(row),
+         :ok <- validate_g10_percentages(row),
          :ok <- validate_uniform_sizes(row),
          :ok <- validate_profile(row),
          :ok <- validate_identifier_match(row) do
@@ -628,6 +649,11 @@ defmodule Dbservice.LmsStudentIngestion do
     pen_number = trim_blank_to_nil(row["pen_number"])
     g10_board = normalize_g10_board(row["g10_board"])
     g10_roll_no = normalize_g10_roll(row["g10_roll_no"], g10_board)
+    percentage_in_grade_10_math = normalize_g10_percentage(row["percentage_in_grade_10_math"])
+
+    percentage_in_grade_10_science =
+      normalize_g10_percentage(row["percentage_in_grade_10_science"])
+
     graduating_year = g12_graduating_year(grade, academic_year)
     student_id = generated_student_id(graduating_year, g10_roll_no)
     student_name = normalize_name(row["student_name"])
@@ -642,6 +668,8 @@ defmodule Dbservice.LmsStudentIngestion do
       "g10_roll_no" => g10_roll_no,
       "student_id" => student_id,
       "g10_board" => g10_board,
+      "percentage_in_grade_10_math" => percentage_in_grade_10_math,
+      "percentage_in_grade_10_science" => percentage_in_grade_10_science,
       "gender" => gender,
       "date_of_birth" => date_of_birth,
       "category" => row["category"],
@@ -664,6 +692,8 @@ defmodule Dbservice.LmsStudentIngestion do
       "physically_handicapped" => row["physically_handicapped"],
       "g10_board" => g10_board,
       "g10_roll_no" => blank_to_nil(g10_roll_no),
+      "percentage_in_grade_10_math" => percentage_in_grade_10_math,
+      "percentage_in_grade_10_science" => percentage_in_grade_10_science,
       "board_stream" => row["board_stream"],
       "stream" => normalize_stream(row["stream"]),
       "father_name" => normalize_name(row["father_name"]),
@@ -679,15 +709,11 @@ defmodule Dbservice.LmsStudentIngestion do
 
   def normalize_g10_roll(value, @cbse_board) when is_binary(value), do: String.trim(value)
 
-  def normalize_g10_roll(value, nil) when is_binary(value) do
+  def normalize_g10_roll(value, _board) when is_binary(value) do
     value
     |> String.replace(~r/[^A-Za-z0-9]/, "")
     |> String.upcase()
     |> String.trim_leading("0")
-  end
-
-  def normalize_g10_roll(value, _board) when is_binary(value) do
-    value |> String.replace(~r/\s+/, "") |> String.upcase()
   end
 
   def normalize_g10_roll(_value, _board), do: nil
@@ -802,9 +828,60 @@ defmodule Dbservice.LmsStudentIngestion do
 
     roll = get_in(row, ["student", "g10_roll_no"])
 
-    if board in ["CBSE", "Others"] or (roll in [nil, ""] and board in [nil, ""]),
+    if valid_g10_board_value?(board) or (roll in [nil, ""] and board in [nil, ""]),
       do: :ok,
-      else: {:error, "Grade 10 Board must be CBSE or Others"}
+      else: {:error, "Grade 10 Board must be one of the listed boards"}
+  end
+
+  defp valid_g10_board_value?("Others"), do: true
+  defp valid_g10_board_value?(board) when is_binary(board), do: G10Boards.active_code?(board)
+  defp valid_g10_board_value?(_board), do: false
+
+  defp validate_g10_percentages(row) do
+    Enum.reduce_while(@g10_percentage_fields, :ok, fn field, _acc ->
+      case parse_optional_g10_percentage(row[field]) do
+        {:ok, _normalized} -> {:cont, :ok}
+        :error -> {:halt, {:error, g10_percentage_error_message(field)}}
+      end
+    end)
+  end
+
+  @doc false
+  def g10_percentage_error_message(field) do
+    "Grade 10 % in #{@g10_percentage_labels[field]} must be a whole number from 0 to 100"
+  end
+
+  @doc false
+  def parse_g10_percentage(value) when is_integer(value) and value >= 0 and value <= 100 do
+    {:ok, Integer.to_string(value)}
+  end
+
+  def parse_g10_percentage(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if Regex.match?(~r/\A[0-9]+\z/, trimmed) do
+      int = String.to_integer(trimmed)
+      if int <= 100, do: {:ok, Integer.to_string(int)}, else: :error
+    else
+      :error
+    end
+  end
+
+  def parse_g10_percentage(_value), do: :error
+
+  defp parse_optional_g10_percentage(nil), do: {:ok, nil}
+
+  defp parse_optional_g10_percentage(value) when is_binary(value) do
+    if String.trim(value) == "", do: {:ok, nil}, else: parse_g10_percentage(value)
+  end
+
+  defp parse_optional_g10_percentage(value), do: parse_g10_percentage(value)
+
+  defp normalize_g10_percentage(value) do
+    case parse_optional_g10_percentage(value) do
+      {:ok, normalized} -> normalized
+      :error -> nil
+    end
   end
 
   defp validate_pen(row) do

@@ -6,6 +6,7 @@ defmodule DbserviceWeb.LmsStudentIngestionControllerTest do
   alias Dbservice.AuthGroups
   alias Dbservice.Batches.Batch
   alias Dbservice.EnrollmentRecords.EnrollmentRecord
+  alias Dbservice.G10Boards
   alias Dbservice.Grades.Grade
   alias Dbservice.Groups.Group
   alias Dbservice.Groups.AuthGroup
@@ -521,7 +522,7 @@ defmodule DbserviceWeb.LmsStudentIngestionControllerTest do
 
       refute Map.has_key?(created_values, "pen_number")
       refute Map.has_key?(created_values, "g10_roll_no")
-      refute Map.has_key?(created_values, "annual_family_income")
+      assert created_values["annual_family_income"] == nil
       assert created_values["phone"] == "9876543207"
     end
 
@@ -935,8 +936,8 @@ defmodule DbserviceWeb.LmsStudentIngestionControllerTest do
                ["PEN Number must be exactly 11 digits"],
                ["PEN Number must be exactly 11 digits"],
                ["PEN Number or Grade 10 Roll no is required"],
-               ["Grade 10 Board must be CBSE or Others"],
-               ["Grade 10 Board must be CBSE or Others"]
+               ["Grade 10 Board must be one of the listed boards"],
+               ["Grade 10 Board must be one of the listed boards"]
              ]
 
       assert Repo.get_by!(Student, pen_number: "01234567890")
@@ -1035,7 +1036,7 @@ defmodule DbserviceWeb.LmsStudentIngestionControllerTest do
       assert {other.g10_board, other.g10_roll_no} == {nil, "AB1234"}
 
       assert Enum.at(response["results"], 2)["row_errors"] == [
-               "Grade 10 Board must be CBSE or Others"
+               "Grade 10 Board must be one of the listed boards"
              ]
     end
 
@@ -2155,6 +2156,364 @@ defmodule DbserviceWeb.LmsStudentIngestionControllerTest do
       student = Repo.get_by!(Student, pen_number: "12345678901")
       assert student.tshirt_size == "M"
       assert student.track_pant_size == "XXXL"
+    end
+
+    test "accepts listed g10_board codes and Others in phone mode and rejects aliases, full names, unknown, and inactive boards",
+         %{conn: conn} do
+      school = insert_eligible_school!()
+      insert_auth_group!("EnableStudents")
+      insert_grade!(11)
+      insert_nvs_batch!(11, "engineering")
+
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+
+      rows = [
+        phone_row("9876541001", %{"row_number" => 2, "g10_board" => "CBSE"}),
+        phone_row("9876541002", %{"row_number" => 3, "g10_board" => " PSEB "}),
+        phone_row("9876541003", %{"row_number" => 4, "g10_board" => "BSE Odisha"}),
+        phone_row("9876541004", %{"row_number" => 5, "g10_board" => "Punjab Open School"}),
+        phone_row("9876541005", %{"row_number" => 6, "g10_board" => "Others"}),
+        phone_row("9876541006", %{"row_number" => 7, "g10_board" => "ICSE"}),
+        phone_row("9876541007", %{
+          "row_number" => 8,
+          "g10_board" => "Central Board of Secondary Education"
+        }),
+        phone_row("9876541008", %{"row_number" => 9, "g10_board" => "Made Up Board"})
+      ]
+
+      response =
+        conn
+        |> post(
+          "/api/lms/students/bulk-create-with-enrollments",
+          payload(school, rows) |> Map.put("registration_mode", "phone")
+        )
+        |> json_response(200)
+
+      assert response["totals"]["created"] == 5
+      assert response["totals"]["rejected"] == 3
+
+      assert Repo.get_by!(Student, student_id: "9876541001").g10_board == "CBSE"
+      assert Repo.get_by!(Student, student_id: "9876541002").g10_board == "PSEB"
+      assert Repo.get_by!(Student, student_id: "9876541003").g10_board == "BSE Odisha"
+      assert Repo.get_by!(Student, student_id: "9876541004").g10_board == "Punjab Open School"
+      assert Repo.get_by!(Student, student_id: "9876541005").g10_board == nil
+
+      for idx <- [5, 6, 7] do
+        assert Enum.at(response["results"], idx)["row_errors"] == [
+                 "Grade 10 Board must be one of the listed boards"
+               ]
+      end
+
+      # Inactive board is rejected
+      pseb = G10Boards.get_g10_board_by_code("PSEB")
+      {:ok, _} = G10Boards.update_g10_board(pseb, %{is_active: false})
+
+      inactive_response =
+        conn
+        |> recycle()
+        |> post(
+          "/api/lms/students/bulk-create-with-enrollments",
+          payload(school, [phone_row("9876541009", %{"g10_board" => "PSEB"})])
+          |> Map.put("registration_mode", "phone")
+        )
+        |> json_response(200)
+
+      assert inactive_response["totals"]["rejected"] == 1
+
+      assert hd(inactive_response["results"])["row_errors"] == [
+               "Grade 10 Board must be one of the listed boards"
+             ]
+    end
+
+    test "accepts listed g10_board codes with non-CBSE roll rules in approved mode", %{conn: conn} do
+      use_test_registration_mode!("approved")
+
+      school = insert_eligible_school!()
+      insert_auth_group!("EnableStudents")
+      insert_grade!(11)
+      insert_nvs_batch!(11, "engineering")
+
+      rows = [
+        valid_row(%{
+          "row_number" => 2,
+          "pen_number" => nil,
+          "g10_board" => "PSEB",
+          "g10_roll_no" => "00-ab 12/34"
+        }),
+        valid_row(%{
+          "row_number" => 3,
+          "pen_number" => nil,
+          "g10_board" => "BSE Odisha",
+          "g10_roll_no" => "OD123456"
+        }),
+        valid_row(%{
+          "row_number" => 4,
+          "pen_number" => nil,
+          "g10_board" => "Punjab Open School",
+          "g10_roll_no" => "POS9988"
+        }),
+        valid_row(%{
+          "row_number" => 5,
+          "pen_number" => nil,
+          "g10_board" => "ICSE",
+          "g10_roll_no" => "IC12345"
+        })
+      ]
+
+      response =
+        conn
+        |> post("/api/lms/students/bulk-create-with-enrollments", payload(school, rows))
+        |> json_response(200)
+
+      assert response["totals"]["created"] == 3
+      assert response["totals"]["rejected"] == 1
+
+      pseb_student = Repo.get_by!(Student, student_id: "2028AB1234")
+      assert {pseb_student.g10_board, pseb_student.g10_roll_no} == {"PSEB", "AB1234"}
+
+      odisha_student = Repo.get_by!(Student, student_id: "2028OD123456")
+      assert {odisha_student.g10_board, odisha_student.g10_roll_no} == {"BSE Odisha", "OD123456"}
+
+      pos_student = Repo.get_by!(Student, student_id: "2028POS9988")
+      assert {pos_student.g10_board, pos_student.g10_roll_no} == {"Punjab Open School", "POS9988"}
+
+      assert Enum.at(response["results"], 3)["row_errors"] == [
+               "Grade 10 Board must be one of the listed boards"
+             ]
+    end
+
+    test "validates, canonicalizes, and audits Grade 10 Maths and Science percentages in phone and approved modes",
+         %{conn: conn} do
+      school = insert_eligible_school!()
+      insert_auth_group!("EnableStudents")
+      insert_grade!(11)
+      insert_nvs_batch!(11, "engineering")
+
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+
+      phone_rows = [
+        phone_row("9876542001", %{
+          "row_number" => 2,
+          "percentage_in_grade_10_math" => 0,
+          "percentage_in_grade_10_science" => 100
+        }),
+        phone_row("9876542002", %{
+          "row_number" => 3,
+          "percentage_in_grade_10_math" => "85",
+          "percentage_in_grade_10_science" => "085"
+        }),
+        phone_row("9876542003", %{
+          "row_number" => 4,
+          "percentage_in_grade_10_math" => "",
+          "percentage_in_grade_10_science" => nil
+        }),
+        phone_row("9876542004", %{
+          "row_number" => 5,
+          "percentage_in_grade_10_math" => "100.5"
+        }),
+        phone_row("9876542005", %{
+          "row_number" => 6,
+          "percentage_in_grade_10_science" => "85.0"
+        }),
+        phone_row("9876542006", %{
+          "row_number" => 7,
+          "percentage_in_grade_10_math" => "-1"
+        }),
+        phone_row("9876542007", %{
+          "row_number" => 8,
+          "percentage_in_grade_10_science" => "101"
+        }),
+        phone_row("9876542008", %{
+          "row_number" => 9,
+          "percentage_in_grade_10_math" => "abc"
+        })
+      ]
+
+      response =
+        conn
+        |> post(
+          "/api/lms/students/bulk-create-with-enrollments",
+          payload(school, phone_rows) |> Map.put("registration_mode", "phone")
+        )
+        |> json_response(200)
+
+      assert response["totals"]["created"] == 3
+      assert response["totals"]["rejected"] == 5
+
+      s1 = Repo.get_by!(Student, student_id: "9876542001")
+      assert {s1.percentage_in_grade_10_math, s1.percentage_in_grade_10_science} == {"0", "100"}
+
+      s2 = Repo.get_by!(Student, student_id: "9876542002")
+      assert {s2.percentage_in_grade_10_math, s2.percentage_in_grade_10_science} == {"85", "85"}
+
+      s3 = Repo.get_by!(Student, student_id: "9876542003")
+      assert {s3.percentage_in_grade_10_math, s3.percentage_in_grade_10_science} == {nil, nil}
+
+      audit =
+        Repo.one!(
+          from(a in Dbservice.LmsStudentWriteAudit,
+            where: a.row_number == 3,
+            select: a
+          )
+        )
+
+      assert audit.created_values["percentage_in_grade_10_math"] == "85"
+      assert audit.created_values["percentage_in_grade_10_science"] == "85"
+
+      assert Enum.at(response["results"], 3)["row_errors"] == [
+               "Grade 10 % in Maths must be a whole number from 0 to 100"
+             ]
+
+      assert Enum.at(response["results"], 4)["row_errors"] == [
+               "Grade 10 % in Science must be a whole number from 0 to 100"
+             ]
+
+      assert Enum.at(response["results"], 5)["row_errors"] == [
+               "Grade 10 % in Maths must be a whole number from 0 to 100"
+             ]
+
+      assert Enum.at(response["results"], 6)["row_errors"] == [
+               "Grade 10 % in Science must be a whole number from 0 to 100"
+             ]
+
+      assert Enum.at(response["results"], 7)["row_errors"] == [
+               "Grade 10 % in Maths must be a whole number from 0 to 100"
+             ]
+
+      # Approved mode accepts valid/blank and rejects invalid
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("approved")
+
+      approved_response =
+        conn
+        |> recycle()
+        |> post(
+          "/api/lms/students/bulk-create-with-enrollments",
+          payload(school, [
+            valid_row(%{
+              "row_number" => 2,
+              "pen_number" => "12345678901",
+              "g10_roll_no" => "11112222",
+              "percentage_in_grade_10_math" => "085",
+              "percentage_in_grade_10_science" => 95
+            }),
+            valid_row(%{
+              "row_number" => 3,
+              "pen_number" => "12345678902",
+              "g10_roll_no" => "11112223",
+              "percentage_in_grade_10_math" => "101"
+            }),
+            valid_row(%{
+              "row_number" => 4,
+              "pen_number" => "12345678903",
+              "g10_roll_no" => "11112224",
+              "percentage_in_grade_10_science" => "abc"
+            })
+          ])
+        )
+        |> json_response(200)
+
+      assert approved_response["totals"]["created"] == 1
+      assert approved_response["totals"]["rejected"] == 2
+
+      approved_student = Repo.get_by!(Student, pen_number: "12345678901")
+
+      assert {approved_student.percentage_in_grade_10_math,
+              approved_student.percentage_in_grade_10_science} == {"85", "95"}
+
+      assert Enum.at(approved_response["results"], 1)["row_errors"] == [
+               "Grade 10 % in Maths must be a whole number from 0 to 100"
+             ]
+
+      assert Enum.at(approved_response["results"], 2)["row_errors"] == [
+               "Grade 10 % in Science must be a whole number from 0 to 100"
+             ]
+    end
+
+    test "allows annual_family_income in phone mode while keeping pen_number and g10_roll_no restricted",
+         %{conn: conn} do
+      school = insert_eligible_school!()
+      insert_auth_group!("EnableStudents")
+      insert_grade!(11)
+      insert_nvs_batch!(11, "engineering")
+
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+
+      rows = [
+        phone_row("9876543001", %{
+          "row_number" => 2,
+          "annual_family_income" => "Less than Rs. 1,00,000"
+        }),
+        phone_row("9876543002", %{
+          "row_number" => 3,
+          "pen_number" => "12345678901"
+        }),
+        phone_row("9876543003", %{
+          "row_number" => 4,
+          "g10_roll_no" => "12345678"
+        })
+      ]
+
+      response =
+        conn
+        |> post(
+          "/api/lms/students/bulk-create-with-enrollments",
+          payload(school, rows) |> Map.put("registration_mode", "phone")
+        )
+        |> json_response(200)
+
+      assert response["totals"]["created"] == 1
+      assert response["totals"]["rejected"] == 2
+
+      student = Repo.get_by!(Student, student_id: "9876543001")
+      assert student.annual_family_income == "Less than Rs. 1,00,000"
+
+      audit =
+        Repo.one!(
+          from(a in Dbservice.LmsStudentWriteAudit,
+            where: a.row_number == 2,
+            select: a
+          )
+        )
+
+      assert audit.created_values["annual_family_income"] == "Less than Rs. 1,00,000"
+
+      assert Enum.at(response["results"], 1)["row_errors"] == [
+               "Restricted fields are not allowed in phone mode: pen_number"
+             ]
+
+      assert Enum.at(response["results"], 2)["row_errors"] == [
+               "Restricted fields are not allowed in phone mode: g10_roll_no"
+             ]
+    end
+
+    test "keeps production-LMS-shaped phone-mode create requests working unchanged", %{conn: conn} do
+      school = insert_eligible_school!()
+      insert_auth_group!("EnableStudents")
+      insert_grade!(11)
+      insert_nvs_batch!(11, "engineering")
+
+      on_exit(fn -> LmsStudentRegistrationMode.put_test_active_mode(nil) end)
+      :ok = LmsStudentRegistrationMode.put_test_active_mode("phone")
+
+      rows = [
+        phone_row("9876544001", %{"row_number" => 2, "g10_board" => "CBSE"}),
+        phone_row("9876544002", %{"row_number" => 3, "g10_board" => "Others"})
+      ]
+
+      response =
+        conn
+        |> post(
+          "/api/lms/students/bulk-create-with-enrollments",
+          payload(school, rows) |> Map.put("registration_mode", "phone")
+        )
+        |> json_response(200)
+
+      assert response["totals"]["created"] == 2
+      assert Repo.get_by!(Student, student_id: "9876544001").g10_board == "CBSE"
+      assert Repo.get_by!(Student, student_id: "9876544002").g10_board == nil
     end
   end
 

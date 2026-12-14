@@ -423,7 +423,22 @@ defmodule DbserviceWeb.SwaggerSchema.Student do
             stream(:string, "Canonical stream")
             father_name(:string, "Father's name")
             annual_family_income(:string, "Annual family income")
-            g10_board(:string, "Grade 10 board")
+
+            g10_board(
+              :string,
+              "Grade 10 board code (active code from g10_boards, or Others stored as NULL)"
+            )
+
+            percentage_in_grade_10_math(
+              :string,
+              "Grade 10 Maths percentage (whole number from 0 to 100)"
+            )
+
+            percentage_in_grade_10_science(
+              :string,
+              "Grade 10 Science percentage (whole number from 0 to 100)"
+            )
+
             tshirt_size(:string, "T-shirt size (XXS to XXXL); blank clears it")
             track_pant_size(:string, "Track pant size (XXS to XXXL); blank clears it")
             grade(:integer, "Grade number")

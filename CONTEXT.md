@@ -36,8 +36,8 @@ staging Add/cancel/two full cycles preserved history and an untouched control.
 
 - LMS is the authorization boundary for private NVS student writes; DB Service treats submitted actor metadata as trusted audit context.
 - NVS school scope is established by matching school code and UDISE, current Program 64, and the student's Program 64 enrollment where applicable. The deployed Program 64 Product code is `TP-Async`, so it is not an NVS discriminator. Centre and `school.program_ids` are not part of this scope.
-- PEN and Grade 10 Roll Number are the NVS creation identifiers in Approved mode only; in Phone mode the parent's phone is the creation identifier. APAAR remains historical and read-only.
-- `CBSE` is stored as `CBSE`; `Others` is stored as null. NVS writes store gender `Other`, while legacy input `Others` is accepted.
+- PEN and Grade 10 Roll Number are the NVS creation identifiers in Approved mode only; in Phone mode the parent's phone is the creation identifier. HQ approved Annual Family Income only for the phone-registered cohort (`af_lms#645`); PEN and Grade 10 Roll no are still not collected. APAAR remains historical and read-only.
+- Any active `g10_boards.code` is stored as that code; `Others` is stored as null. NVS writes store gender `Other`, while legacy input `Others` is accepted.
 - NVS batch selection is exact by program, grade, and normalized stream. Missing or ambiguous matches are errors; there is no fallback batch.
 - NVS grade/stream edits and program dropout preserve enrollments and batch memberships belonging to other programs.
 
