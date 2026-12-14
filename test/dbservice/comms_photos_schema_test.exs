@@ -153,6 +153,30 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     end)
   end
 
+  test "a photo can still be deleted after its centre moves to another school" do
+    scope = insert_scope()
+    centre_id = insert_centre!(scope.school_id)
+    {:ok, %{rows: [[photo_id]]}} = insert_portrait(scope, "colour", %{centre_id: centre_id})
+    event_id = insert_event!(scope.school_id)
+
+    Repo.query!("UPDATE comms_photo_events SET centre_id = $1 WHERE id = $2", [
+      centre_id,
+      event_id
+    ])
+
+    {:ok, _} = insert_photo(scope, %{kind: "event", event_id: event_id})
+
+    Repo.query!("UPDATE centres SET school_id = $1 WHERE id = $2", [insert_school!(), centre_id])
+
+    assert {:ok, _} =
+             Repo.query(
+               "UPDATE comms_photos SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
+               [photo_id]
+             )
+
+    assert {:ok, _} = insert_photo(scope, %{kind: "event", event_id: event_id})
+  end
+
   test "keeps updated_at current, and tagging or untagging touches the photo" do
     scope = insert_scope()
 

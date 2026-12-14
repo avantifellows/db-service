@@ -281,6 +281,18 @@ defmodule Dbservice.Repo.Migrations.CreateCommsPhotos do
             END IF;
           END IF;
         END IF;
+        -- Only when the place is set or changed: an admin may later move a centre to another
+        -- school, and that must not stop old photos being deleted. An event photo's place comes
+        -- from its event, which was checked when it was filed.
+        IF TG_TABLE_NAME = 'comms_photos' THEN
+          IF NEW.event_id IS NOT NULL THEN
+            RETURN NEW;
+          END IF;
+        END IF;
+        IF TG_OP = 'UPDATE' AND NEW.school_id IS NOT DISTINCT FROM OLD.school_id
+          AND NEW.centre_id IS NOT DISTINCT FROM OLD.centre_id THEN
+          RETURN NEW;
+        END IF;
         IF NEW.school_id IS NOT NULL AND NEW.centre_id IS NOT NULL AND NOT EXISTS (
           SELECT 1 FROM centres c WHERE c.id = NEW.centre_id AND c.school_id = NEW.school_id
         ) THEN
