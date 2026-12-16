@@ -216,7 +216,7 @@ defmodule DbserviceWeb.UserSessionController do
 
   defp delete_student_and_related_data(student) do
     Repo.transaction(fn ->
-      with {:ok, _} <- Repo.delete(student),
+      with {:ok, _} <- Users.delete_student(student),
            {:ok, _} <- delete_enrollment_record(student.user_id),
            {:ok, _} <- delete_group_user(student.user_id),
            {:ok, _} <- delete_user(student.user_id) do
