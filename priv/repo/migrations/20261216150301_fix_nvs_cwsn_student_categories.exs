@@ -10,7 +10,7 @@ defmodule Dbservice.Repo.Migrations.FixNvsCwsnStudentCategories do
   Only students with a current batch enrollment (`enrollment_record.group_type = 'batch'`,
   `is_current = true`) in a batch with `program_id = 64` are touched. Before updating,
   the affected `(id, category, updated_at)` rows are snapshotted into
-  `bak_20261214123345_student_category`. The update re-checks the live row so any
+  `bak_20261216150301_student_category`. The update re-checks the live row so any
   concurrent edit between snapshot and update is preserved, and `down/0` restores
   only rows whose current category still matches what the migration wrote before
   dropping the backup table.
@@ -19,7 +19,7 @@ defmodule Dbservice.Repo.Migrations.FixNvsCwsnStudentCategories do
 
   require Logger
 
-  @backup_table "bak_20261214123345_student_category"
+  @backup_table "bak_20261216150301_student_category"
 
   def backup_table, do: @backup_table
 

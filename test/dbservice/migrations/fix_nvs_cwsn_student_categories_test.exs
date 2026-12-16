@@ -1,6 +1,6 @@
 defmodule Dbservice.Migrations.FixNvsCwsnStudentCategoriesTest do
   @moduledoc """
-  Exercises the SQL from `20261214123345_fix_nvs_cwsn_student_categories.exs`
+  Exercises the SQL from `20261216150301_fix_nvs_cwsn_student_categories.exs`
   against fixtures, since the migration itself has already run on the test database.
   """
   use Dbservice.DataCase, async: false
@@ -13,7 +13,7 @@ defmodule Dbservice.Migrations.FixNvsCwsnStudentCategoriesTest do
   alias Dbservice.Users.Student
   alias Dbservice.UsersFixtures
 
-  Code.require_file("priv/repo/migrations/20261214123345_fix_nvs_cwsn_student_categories.exs")
+  Code.require_file("priv/repo/migrations/20261216150301_fix_nvs_cwsn_student_categories.exs")
 
   @migration Dbservice.Repo.Migrations.FixNvsCwsnStudentCategories
   @test_backup_table "bak_test_fix_nvs_cwsn_student_category"
@@ -227,6 +227,6 @@ defmodule Dbservice.Migrations.FixNvsCwsnStudentCategoriesTest do
   end
 
   test "backup table name follows bak_<version>_student_category convention" do
-    assert @migration.backup_table() == "bak_20261214123345_student_category"
+    assert @migration.backup_table() == "bak_20261216150301_student_category"
   end
 end
