@@ -4,6 +4,8 @@ defmodule Dbservice.Repo.Migrations.AddRegistrationWindowToExamOccurrence do
   @unique_index :exam_occurrence_exam_id_year_session_unique_index
 
   def up do
+    execute("SET LOCAL lock_timeout = '5s'")
+
     # An exam's registration window is the pair of dates it opens and closes
     # on. The closing date was already here, but as free text; the opening date
     # was not here at all. Both are now real dates, so a window can be compared
@@ -31,6 +33,8 @@ defmodule Dbservice.Repo.Migrations.AddRegistrationWindowToExamOccurrence do
   end
 
   def down do
+    execute("SET LOCAL lock_timeout = '5s'")
+
     drop_if_exists index(:exam_occurrence, [], name: @unique_index)
 
     execute("""

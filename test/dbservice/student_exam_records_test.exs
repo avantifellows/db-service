@@ -549,6 +549,196 @@ defmodule Dbservice.StudentExamRecordsTest do
       assert flipped.not_applied_reason == nil
     end
 
+    test "update_student_exam_record/2 clears stale password and roll no when flipping not_applied to applied",
+         %{attrs: attrs} do
+      ciphertext = "AQICAHhEeGFtcGxlLWttcy1jaXBoZXJ0ZXh0Lw=="
+
+      {:ok, record} =
+        StudentExamRecords.create_student_exam_record(
+          Map.merge(attrs, %{
+            exam_roll_no: "OLD-ROLL",
+            application_password_ciphertext: ciphertext
+          })
+        )
+
+      {:ok, not_applied} =
+        StudentExamRecords.update_student_exam_record(record, %{
+          application_status: "not_applied",
+          not_applied_reason: "Withdrew"
+        })
+
+      assert not_applied.exam_roll_no == "OLD-ROLL"
+      assert not_applied.application_password_ciphertext == ciphertext
+
+      assert {:ok, %StudentExamRecord{} = reapplied} =
+               StudentExamRecords.update_student_exam_record(not_applied, %{
+                 application_status: "applied",
+                 application_number: "APP-NEW-1"
+               })
+
+      assert reapplied.application_status == "applied"
+      assert reapplied.application_number == "APP-NEW-1"
+      assert reapplied.exam_roll_no == nil
+      assert reapplied.application_password == nil
+      assert reapplied.application_password_ciphertext == nil
+
+      [_created, _withdrawn, reapplied_entry] =
+        Dbservice.StudentExamRecordHistory.list_for_record(record.id)
+
+      assert reapplied_entry.action == "updated"
+      assert reapplied_entry.changes["exam_roll_no"] == ["OLD-ROLL", nil]
+      assert reapplied_entry.changes["application_password"] == "changed"
+      refute Map.has_key?(reapplied_entry.changes, "application_password_ciphertext")
+      refute String.contains?(Jason.encode!(reapplied_entry.changes), ciphertext)
+
+      # Legacy plaintext password is also cleared on not_applied -> applied without leaking.
+      {:ok, legacy} =
+        StudentExamRecords.create_student_exam_record(
+          Map.merge(attrs, %{
+            application_number: "APP-LEGACY-#{System.unique_integer([:positive])}",
+            application_password: "old-plain-secret",
+            exam_roll_no: "OLD-LEGACY-ROLL"
+          })
+        )
+
+      {:ok, legacy_not_applied} =
+        StudentExamRecords.update_student_exam_record(legacy, %{
+          application_status: "not_applied"
+        })
+
+      assert {:ok, %StudentExamRecord{} = legacy_reapplied} =
+               StudentExamRecords.update_student_exam_record(legacy_not_applied, %{
+                 "application_status" => "applied",
+                 "application_number" => "APP-LEGACY-NEW"
+               })
+
+      assert legacy_reapplied.application_password == nil
+      assert legacy_reapplied.application_password_ciphertext == nil
+      assert legacy_reapplied.exam_roll_no == nil
+
+      [_c, _w, legacy_entry] =
+        Dbservice.StudentExamRecordHistory.list_for_record(legacy.id)
+
+      assert legacy_entry.changes["exam_roll_no"] == ["OLD-LEGACY-ROLL", nil]
+      assert legacy_entry.changes["application_password"] == "changed"
+      refute String.contains?(Jason.encode!(legacy_entry.changes), "old-plain-secret")
+    end
+
+    test "update_student_exam_record/2 preserves newly sent password and roll no when flipping not_applied to applied",
+         %{attrs: attrs} do
+      old_cipher = "AQICAHhvbGQtY2lwaGVydGV4dA=="
+      new_cipher = "AQICAHhuZXctY2lwaGVydGV4dA=="
+
+      {:ok, record} =
+        StudentExamRecords.create_student_exam_record(
+          Map.merge(attrs, %{
+            exam_roll_no: "OLD-ROLL",
+            application_password_ciphertext: old_cipher
+          })
+        )
+
+      {:ok, not_applied} =
+        StudentExamRecords.update_student_exam_record(record, %{
+          application_status: "not_applied"
+        })
+
+      assert {:ok, %StudentExamRecord{} = reapplied} =
+               StudentExamRecords.update_student_exam_record(not_applied, %{
+                 application_status: "applied",
+                 application_number: "APP-NEW-2",
+                 exam_roll_no: "NEW-ROLL",
+                 application_password_ciphertext: new_cipher
+               })
+
+      assert reapplied.application_status == "applied"
+      assert reapplied.application_number == "APP-NEW-2"
+      assert reapplied.exam_roll_no == "NEW-ROLL"
+      assert reapplied.application_password == nil
+      assert reapplied.application_password_ciphertext == new_cipher
+    end
+
+    test "update_student_exam_record/2 keeps password and roll no on applied -> applied application_number fix",
+         %{attrs: attrs} do
+      ciphertext = "AQICAHhrZWVwLW1lLXVuc2NhdGhlZA=="
+
+      {:ok, record} =
+        StudentExamRecords.create_student_exam_record(
+          Map.merge(attrs, %{
+            exam_roll_no: "KEEP-ROLL",
+            application_password_ciphertext: ciphertext
+          })
+        )
+
+      assert {:ok, %StudentExamRecord{} = fixed} =
+               StudentExamRecords.update_student_exam_record(record, %{
+                 application_number: "APP-TYPO-FIX"
+               })
+
+      assert fixed.application_number == "APP-TYPO-FIX"
+      assert fixed.exam_roll_no == "KEEP-ROLL"
+      assert fixed.application_password_ciphertext == ciphertext
+
+      assert {:ok, %StudentExamRecord{} = fixed_with_status} =
+               StudentExamRecords.update_student_exam_record(fixed, %{
+                 application_status: "applied",
+                 application_number: "APP-TYPO-FIX-2"
+               })
+
+      assert fixed_with_status.application_number == "APP-TYPO-FIX-2"
+      assert fixed_with_status.exam_roll_no == "KEEP-ROLL"
+      assert fixed_with_status.application_password_ciphertext == ciphertext
+    end
+
+    test "database CHECK constraint rejects not_applied rows carrying application_number or sessions_applied",
+         %{attrs: attrs} do
+      assert_raise Postgrex.Error, ~r/student_exam_record_not_applied_fields_check/, fn ->
+        Repo.query!(
+          """
+          INSERT INTO student_exam_record
+            (student_id, exam_id, application_status, application_number, inserted_at, updated_at)
+          VALUES ($1, $2, 'not_applied', 'SHOULD-FAIL', now(), now())
+          """,
+          [attrs.student_id, attrs.exam_id]
+        )
+      end
+
+      assert_raise Postgrex.Error, ~r/student_exam_record_not_applied_fields_check/, fn ->
+        Repo.query!(
+          """
+          INSERT INTO student_exam_record
+            (student_id, exam_id, application_status, sessions_applied, inserted_at, updated_at)
+          VALUES ($1, $2, 'not_applied', ARRAY[1], now(), now())
+          """,
+          [attrs.student_id, attrs.exam_id]
+        )
+      end
+
+      %{rows: [[id]]} =
+        Repo.query!(
+          """
+          INSERT INTO student_exam_record
+            (student_id, exam_id, application_status, application_number, sessions_applied, inserted_at, updated_at)
+          VALUES ($1, $2, 'not_applied', NULL, NULL, now(), now())
+          RETURNING id
+          """,
+          [attrs.student_id, attrs.exam_id]
+        )
+
+      assert_raise Postgrex.Error, ~r/student_exam_record_not_applied_fields_check/, fn ->
+        Repo.query!(
+          "UPDATE student_exam_record SET application_number = 'LATER' WHERE id = $1",
+          [id]
+        )
+      end
+
+      assert_raise Postgrex.Error, ~r/student_exam_record_not_applied_fields_check/, fn ->
+        Repo.query!(
+          "UPDATE student_exam_record SET sessions_applied = ARRAY[2] WHERE id = $1",
+          [id]
+        )
+      end
+    end
+
     test "update_student_exam_record/2 leaves the status alone when it is not sent", %{
       attrs: attrs
     } do
@@ -1236,6 +1426,88 @@ defmodule Dbservice.StudentExamRecordsTest do
 
       assert [%StudentExamRecord{id: id, application_status: "applied"}] = rows_for(attrs)
       assert id == applied.id
+    end
+
+    test "claiming a not-applied row clears stale password and roll no unless provided", %{
+      attrs: attrs
+    } do
+      old_cipher = "AQICAHhzdGFsZS11cHNlcnQtY2lwaGVy"
+      new_cipher = "AQICAHhmcmVzaC11cHNlcnQtY2lwaGVy"
+
+      {:ok, {:created, applied}} =
+        StudentExamRecords.upsert_student_exam_record(
+          Map.merge(attrs, %{
+            exam_year: 2027,
+            exam_roll_no: "STALE-ROLL",
+            application_password_ciphertext: old_cipher
+          })
+        )
+
+      {:ok, {:updated, not_applied}} =
+        StudentExamRecords.upsert_student_exam_record(
+          not_applied_attrs(attrs, %{exam_year: 2027, not_applied_reason: "Withdrew"})
+        )
+
+      assert not_applied.id == applied.id
+      assert not_applied.exam_roll_no == "STALE-ROLL"
+      assert not_applied.application_password_ciphertext == old_cipher
+
+      # Re-applying via POST upsert without password or roll no clears both.
+      assert {:ok, {:updated, claimed}} =
+               StudentExamRecords.upsert_student_exam_record(%{
+                 "student_id" => attrs.student_id,
+                 "exam_id" => attrs.exam_id,
+                 "exam_year" => 2027,
+                 "application_number" => "APP-CLAIMED-1"
+               })
+
+      assert claimed.id == applied.id
+      assert claimed.application_status == "applied"
+      assert claimed.application_number == "APP-CLAIMED-1"
+      assert claimed.exam_roll_no == nil
+      assert claimed.application_password == nil
+      assert claimed.application_password_ciphertext == nil
+
+      [_created, _withdrawn, claimed_entry] =
+        Dbservice.StudentExamRecordHistory.list_for_record(claimed.id)
+
+      assert claimed_entry.changes["exam_roll_no"] == ["STALE-ROLL", nil]
+      assert claimed_entry.changes["application_password"] == "changed"
+      refute Map.has_key?(claimed_entry.changes, "application_password_ciphertext")
+      refute String.contains?(Jason.encode!(claimed_entry.changes), old_cipher)
+
+      # Re-applying with newly sent password and roll no preserves the new values.
+      {:ok, {:updated, _}} =
+        StudentExamRecords.upsert_student_exam_record(
+          Map.merge(attrs, %{
+            exam_year: 2027,
+            application_number: "APP-CLAIMED-1",
+            exam_roll_no: "OLDER-ROLL",
+            application_password: "legacy-plain-password"
+          })
+        )
+
+      {:ok, {:updated, withdrawn_again}} =
+        StudentExamRecords.upsert_student_exam_record(
+          not_applied_attrs(attrs, %{exam_year: 2027})
+        )
+
+      assert withdrawn_again.application_password == "legacy-plain-password"
+
+      assert {:ok, {:updated, reclaimed}} =
+               StudentExamRecords.upsert_student_exam_record(%{
+                 "student_id" => attrs.student_id,
+                 "exam_id" => attrs.exam_id,
+                 "exam_year" => 2027,
+                 "application_number" => "APP-CLAIMED-2",
+                 "exam_roll_no" => "FRESH-ROLL",
+                 "application_password_ciphertext" => new_cipher
+               })
+
+      assert reclaimed.id == applied.id
+      assert reclaimed.exam_roll_no == "FRESH-ROLL"
+      assert reclaimed.application_password == nil
+      assert reclaimed.application_password_ciphertext == new_cipher
     end
   end
 end

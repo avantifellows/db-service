@@ -47,6 +47,10 @@ defmodule Dbservice.Exams.StudentExamRecord do
     # Sittings of a multi-session exam the student did not apply for, kept
     # beside `sessions_applied` so one row can say "applied for Session 1, not
     # for Session 2": %{"2" => %{"reason" => "Fee not paid"}}.
+    # A legacy applied JEE row with `sessions_applied = NULL` (recorded outside
+    # the NVS Exam Data tab) can still carry `session_not_applied`, so
+    # downstream/warehouse readers should not assume `sessions_applied` is
+    # always non-null when `session_not_applied` is set.
     field :session_not_applied, :map
     # Legacy plaintext, retired by application_password_ciphertext and dropped
     # once the backfill has re-encrypted every value.
@@ -79,6 +83,9 @@ defmodule Dbservice.Exams.StudentExamRecord do
   two (null and blank are rejected).
 
     * "applied" requires `application_number` and clears `not_applied_reason`.
+      Flipping an existing "not_applied" row to "applied" also clears any stale
+      `application_password`, `application_password_ciphertext`, and
+      `exam_roll_no` unless explicitly sent in the request.
     * "not_applied" holds no application: a stored `application_number` and
       `sessions_applied` are cleared, and sending either one non-blank in the
       same request is rejected rather than silently dropped.
@@ -150,6 +157,10 @@ defmodule Dbservice.Exams.StudentExamRecord do
       name: :student_exam_record_application_status_check,
       message: "is invalid"
     )
+    |> check_constraint(:application_status,
+      name: :student_exam_record_not_applied_fields_check,
+      message: "cannot hold application_number or sessions_applied when not_applied"
+    )
   end
 
   # A status that is sent must be one of the two values. `cast/3` would turn a
@@ -189,8 +200,38 @@ defmodule Dbservice.Exams.StudentExamRecord do
         changeset
         |> validate_required([:application_number])
         |> put_change(:not_applied_reason, nil)
+        |> clear_stale_fields_on_reapply()
     end
   end
+
+  # When an existing "not_applied" row flips back to "applied", any password or
+  # roll number left over from an earlier withdrawn application is stale and
+  # must not carry into the new application unless the caller sent it. Normal
+  # "applied" -> "applied" edits (such as fixing a typo in application_number)
+  # leave them untouched.
+  defp clear_stale_fields_on_reapply(
+         %Ecto.Changeset{data: %__MODULE__{application_status: @not_applied}} = changeset
+       ) do
+    if get_field(changeset, :application_status) == @applied do
+      Enum.reduce(
+        [:application_password, :application_password_ciphertext, :exam_roll_no],
+        changeset,
+        fn field, cs ->
+          if param_sent?(cs, field), do: cs, else: put_change(cs, field, nil)
+        end
+      )
+    else
+      changeset
+    end
+  end
+
+  defp clear_stale_fields_on_reapply(changeset), do: changeset
+
+  defp param_sent?(%Ecto.Changeset{params: params}, field) when is_map(params) do
+    Map.has_key?(params, Atom.to_string(field)) or Map.has_key?(params, field)
+  end
+
+  defp param_sent?(_changeset, _field), do: false
 
   # What the row already holds is cleared: marking a student "not applied" is
   # how an application is withdrawn. What the request itself sends is not - a

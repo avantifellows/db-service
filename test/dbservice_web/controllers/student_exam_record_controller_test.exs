@@ -705,6 +705,73 @@ defmodule DbserviceWeb.StudentExamRecordControllerTest do
              } = flipped
     end
 
+    test "flipping not_applied to applied clears stale password and roll no unless resent",
+         %{conn: conn} = ctx do
+      old_cipher = "AQICAHhzdGFsZS1jb250cm9sbGVy"
+      new_cipher = "AQICAHhmcmVzaC1jb250cm9sbGVy"
+
+      created =
+        post_record(
+          ctx,
+          %{
+            exam_year: 2027,
+            application_number: "APP-CTRL-1",
+            exam_roll_no: "CTRL-OLD-ROLL",
+            application_password_ciphertext: old_cipher
+          },
+          201
+        )
+
+      _withdrawn =
+        patch(conn, ~p"/api/student-exam-record/#{created["id"]}", %{
+          application_status: "not_applied"
+        })
+        |> json_response(200)
+
+      reapplied =
+        patch(conn, ~p"/api/student-exam-record/#{created["id"]}", %{
+          application_status: "applied",
+          application_number: "APP-CTRL-2"
+        })
+        |> json_response(200)
+
+      assert %{
+               "application_status" => "applied",
+               "application_number" => "APP-CTRL-2",
+               "exam_roll_no" => nil,
+               "application_password" => nil,
+               "application_password_ciphertext" => nil
+             } = reapplied
+
+      # Re-populate, withdraw again, and claim via POST with fresh credentials.
+      _populated =
+        patch(conn, ~p"/api/student-exam-record/#{created["id"]}", %{
+          exam_roll_no: "CTRL-OLD-ROLL-2",
+          application_password_ciphertext: old_cipher
+        })
+        |> json_response(200)
+
+      _withdrawn2 =
+        post_record(ctx, %{exam_year: 2027, application_status: "not_applied"}, 200)
+
+      claimed =
+        post_record(
+          ctx,
+          %{
+            exam_year: 2027,
+            application_number: "APP-CTRL-3",
+            exam_roll_no: "CTRL-NEW-ROLL",
+            application_password_ciphertext: new_cipher
+          },
+          200
+        )
+
+      assert claimed["id"] == created["id"]
+      assert claimed["exam_roll_no"] == "CTRL-NEW-ROLL"
+      assert claimed["application_password"] == nil
+      assert claimed["application_password_ciphertext"] == new_cipher
+    end
+
     test "PATCH answers 422 when a number is sent with not_applied, and changes nothing",
          %{conn: conn} = ctx do
       number = "APP-#{System.unique_integer([:positive])}"

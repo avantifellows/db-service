@@ -2,6 +2,8 @@ defmodule Dbservice.Repo.Migrations.AddApplicationStatusToStudentExamRecord do
   use Ecto.Migration
 
   def up do
+    execute("SET LOCAL lock_timeout = '5s'")
+
     # Until now a row here meant "this student applied for this exam". NVS
     # schools also record the opposite answer - the student did not apply, and
     # optionally why - so the row needs to say which of the two it is.
@@ -28,6 +30,8 @@ defmodule Dbservice.Repo.Migrations.AddApplicationStatusToStudentExamRecord do
   end
 
   def down do
+    execute("SET LOCAL lock_timeout = '5s'")
+
     drop_if_exists constraint(
                      :student_exam_record,
                      :student_exam_record_application_status_check
