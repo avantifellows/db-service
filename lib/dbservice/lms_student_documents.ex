@@ -109,9 +109,11 @@ defmodule Dbservice.LmsStudentDocuments do
     StudentExamRecordHistory.document_replaced(doc, replaced_id, history_opts)
   end
 
-  # The registration must exist and belong to the document's student, and the
-  # sitting must be one the student applied for: a registration with sittings
-  # takes one of them, a registration without takes none.
+  # The registration must exist, belong to the document's student, and be one
+  # the student applied for - a row that says "not_applied" has no application
+  # to acknowledge. The sitting must be one the student applied for too: a
+  # registration with sittings takes one of them, a registration without takes
+  # none.
   defp validate_exam_slot(changeset, nil) do
     Ecto.Changeset.add_error(changeset, :student_exam_record_id, "does not exist")
   end
@@ -127,6 +129,13 @@ defmodule Dbservice.LmsStudentDocuments do
           changeset,
           :student_exam_record_id,
           "belongs to another student"
+        )
+
+      record.application_status == StudentExamRecord.not_applied() ->
+        Ecto.Changeset.add_error(
+          changeset,
+          :student_exam_record_id,
+          "is marked not applied, so it cannot take an exam acknowledgement"
         )
 
       sessions == [] and not is_nil(session) ->

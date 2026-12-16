@@ -179,6 +179,38 @@ defmodule DbserviceWeb.LmsStudentDocumentControllerTest do
     end
   end
 
+  describe "exam acknowledgement on a not-applied registration" do
+    test "answers 422 and stores nothing", %{conn: conn, student: student, create_attrs: attrs} do
+      {:ok, exam} = Dbservice.Exams.create_exam(%{name: "NEET #{System.unique_integer()}"})
+
+      {:ok, record} =
+        Dbservice.StudentExamRecords.create_student_exam_record(%{
+          student_id: student.id,
+          exam_id: exam.id,
+          application_status: "not_applied",
+          not_applied_reason: "Fee not paid"
+        })
+
+      ack =
+        Map.merge(attrs, %{
+          document_type: "exam_acknowledgement",
+          student_exam_record_id: record.id
+        })
+
+      resp = conn |> post(~p"/api/lms-student-document", ack) |> json_response(422)
+
+      assert %{"errors" => %{"student_exam_record_id" => [msg]}} = resp
+      assert msg == "is marked not applied, so it cannot take an exam acknowledgement"
+
+      assert LmsStudentDocuments.list_lms_student_documents(%{
+               "student_exam_record_id" => record.id
+             }) == []
+
+      # Only the registration's own creation is in its history.
+      assert [%{action: "created"}] = StudentExamRecordHistory.list_for_record(record.id)
+    end
+  end
+
   describe "exam acknowledgement history params" do
     test "threads history_source and history_actor_email on create, replace, and delete", %{
       conn: conn,
