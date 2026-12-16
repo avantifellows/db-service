@@ -215,7 +215,8 @@ defmodule Dbservice.Schools do
         {:error,
          "Cannot delete school #{school.code}: #{photo_count} centre photo(s) or event(s) " <>
            "still reference it (live, or deleted in the LMS in the last " <>
-           "#{Dbservice.CommsPhotos.erase_after_days()} days)"}
+           "#{Dbservice.CommsPhotos.erase_after_days()} days); retry once that many days have " <>
+           "passed since deleting them in the LMS"}
 
       enrollment_count > 0 or membership_count > 0 ->
         {:error,
@@ -261,11 +262,15 @@ defmodule Dbservice.Schools do
     |> Ecto.Changeset.change()
     |> Ecto.Changeset.foreign_key_constraint(:id,
       name: :comms_photos_school_id_fkey,
-      message: "school has centre photos; delete them in the LMS first"
+      message:
+        "school has centre photos (live, or deleted in the LMS in the last " <>
+          "#{Dbservice.CommsPhotos.erase_after_days()} days); retry once that many days have passed since deleting them in the LMS"
     )
     |> Ecto.Changeset.foreign_key_constraint(:id,
       name: :comms_photo_events_school_id_fkey,
-      message: "school has centre photo events; delete them in the LMS first"
+      message:
+        "school has centre photo events (live, or deleted in the LMS in the last " <>
+          "#{Dbservice.CommsPhotos.erase_after_days()} days); retry once that many days have passed since deleting them in the LMS"
     )
     |> Ecto.Changeset.foreign_key_constraint(:id,
       name: :school_batch_school_id_fkey,

@@ -9,7 +9,7 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     assert_constraint(:unique_violation, fn -> insert_portrait(scope, "colour") end)
 
     Repo.query!(
-      "UPDATE comms_photos SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
+      "UPDATE comms_photos SET deleted_at = (now() AT TIME ZONE 'UTC'), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
       [first_id]
     )
 
@@ -83,7 +83,7 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     assert {:ok, %{rows: [[id]]}} = insert_portrait(scope, "colour", seed)
 
     Repo.query!(
-      "UPDATE comms_photos SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
+      "UPDATE comms_photos SET deleted_at = (now() AT TIME ZONE 'UTC'), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
       [id]
     )
 
@@ -102,7 +102,10 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     assert {:ok, %{rows: [[id]]}} = insert_portrait(scope, "colour")
 
     assert_constraint(:check_violation, fn ->
-      Repo.query("UPDATE comms_photos SET deleted_at = now() WHERE id = $1", [id])
+      Repo.query(
+        "UPDATE comms_photos SET deleted_at = (now() AT TIME ZONE 'UTC') WHERE id = $1",
+        [id]
+      )
     end)
   end
 
@@ -170,7 +173,7 @@ defmodule Dbservice.CommsPhotosSchemaTest do
 
     assert {:ok, _} =
              Repo.query(
-               "UPDATE comms_photos SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
+               "UPDATE comms_photos SET deleted_at = (now() AT TIME ZONE 'UTC'), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
                [photo_id]
              )
 
@@ -203,12 +206,12 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     {:ok, %{rows: [[photo_id]]}} = insert_photo(scope, %{kind: "event", event_id: event_id})
 
     delete_event =
-      "UPDATE comms_photo_events SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1"
+      "UPDATE comms_photo_events SET deleted_at = (now() AT TIME ZONE 'UTC'), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1"
 
     assert_constraint(:check_violation, fn -> Repo.query(delete_event, [event_id]) end)
 
     Repo.query!(
-      "UPDATE comms_photos SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
+      "UPDATE comms_photos SET deleted_at = (now() AT TIME ZONE 'UTC'), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
       [photo_id]
     )
 
@@ -269,7 +272,7 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     end
 
     yesterday = NaiveDateTime.add(NaiveDateTime.utc_now(), -1, :day)
-    last_month = NaiveDateTime.add(NaiveDateTime.utc_now(), -30, :day)
+    last_month = NaiveDateTime.add(NaiveDateTime.utc_now(), -31, :day)
 
     # Deleted yesterday: the CRM may not have read the tombstone yet, so it stays.
     soft_delete.("comms_photos", portrait_id, yesterday)
@@ -278,7 +281,7 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     assert {:error, %Ecto.Changeset{errors: [id: {msg, _}]}} =
              Dbservice.Users.delete_student(student)
 
-    assert msg =~ "last 7 days"
+    assert msg =~ "last 30 days"
 
     soft_delete.("comms_photos", portrait_id, last_month)
     soft_delete.("comms_photos", event_photo_id, last_month)
@@ -300,7 +303,7 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     {:ok, %{rows: [[photo_id]]}} = insert_portrait(scope, "bnw")
 
     Repo.query!(
-      "UPDATE comms_photos SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
+      "UPDATE comms_photos SET deleted_at = (now() AT TIME ZONE 'UTC'), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
       [photo_id]
     )
 

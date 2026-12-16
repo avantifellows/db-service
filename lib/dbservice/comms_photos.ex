@@ -6,7 +6,8 @@ defmodule Dbservice.CommsPhotos do
   the delete for ever.
 
   Before such a delete, rows the LMS deleted more than `erase_after_days/0` days ago are erased
-  for good (their files are already in S3's `photos/deleted/`, which expires them). Newer
+  for good. The window matches the S3 rule that expires `photos/deleted/` after 30 days, so a
+  deleted photo's file and row go at the same time. Newer
   deleted rows are kept: they are the tombstones the CRM's nightly feed reads to erase its own
   copy, so erasing them early would leave the photo in the CRM. Live photos, and photos deleted
   more recently, still block the delete.
@@ -14,7 +15,7 @@ defmodule Dbservice.CommsPhotos do
   import Ecto.Query, warn: false
   alias Dbservice.Repo
 
-  @erase_after_days 7
+  @erase_after_days 30
 
   def erase_after_days, do: @erase_after_days
 

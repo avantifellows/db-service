@@ -595,7 +595,7 @@ defmodule Dbservice.Users do
         name: :comms_photos_student_id_fkey,
         message:
           "student has centre photos (live, or deleted in the LMS in the last " <>
-            "#{Dbservice.CommsPhotos.erase_after_days()} days); delete them in the LMS, then retry"
+            "#{Dbservice.CommsPhotos.erase_after_days()} days); retry once that many days have passed since deleting them in the LMS"
       )
       |> Repo.delete()
       |> case do
