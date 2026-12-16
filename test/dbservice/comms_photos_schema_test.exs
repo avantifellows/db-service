@@ -253,6 +253,64 @@ defmodule Dbservice.CommsPhotosSchemaTest do
     assert {:error, %Ecto.Changeset{}} = Dbservice.Schools.delete_school(school)
   end
 
+  test "photos the LMS deleted over a week ago are erased with the student or school; newer ones still refuse" do
+    scope = insert_scope()
+    {:ok, %{rows: [[portrait_id]]}} = insert_portrait(scope, "colour")
+    event_id = insert_event!(scope.school_id)
+
+    {:ok, %{rows: [[event_photo_id]]}} =
+      insert_photo(scope, %{kind: "event", event_id: event_id})
+
+    soft_delete = fn table, id, at ->
+      Repo.query!(
+        "UPDATE #{table} SET deleted_at = $2, deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
+        [id, at]
+      )
+    end
+
+    yesterday = NaiveDateTime.add(NaiveDateTime.utc_now(), -1, :day)
+    last_month = NaiveDateTime.add(NaiveDateTime.utc_now(), -30, :day)
+
+    # Deleted yesterday: the CRM may not have read the tombstone yet, so it stays.
+    soft_delete.("comms_photos", portrait_id, yesterday)
+    student = Repo.get!(Dbservice.Users.Student, scope.student_id)
+
+    assert {:error, %Ecto.Changeset{errors: [id: {msg, _}]}} =
+             Dbservice.Users.delete_student(student)
+
+    assert msg =~ "last 7 days"
+
+    soft_delete.("comms_photos", portrait_id, last_month)
+    soft_delete.("comms_photos", event_photo_id, last_month)
+    soft_delete.("comms_photo_events", event_id, last_month)
+
+    assert {:ok, _} = Dbservice.Users.delete_student(student)
+
+    Repo.query!("UPDATE school SET code = 'ERASE1' WHERE id = $1", [scope.school_id])
+    assert {:ok, _} = Dbservice.Schools.delete_school_by_code("ERASE1")
+
+    assert Repo.query!(
+             "SELECT (SELECT count(*) FROM comms_photos WHERE id = ANY($1)), (SELECT count(*) FROM comms_photo_events WHERE id = $2)",
+             [[portrait_id, event_photo_id], event_id]
+           ).rows == [[0, 0]]
+  end
+
+  test "a school with a recently deleted photo is refused, with the reason" do
+    scope = insert_scope()
+    {:ok, %{rows: [[photo_id]]}} = insert_portrait(scope, "bnw")
+
+    Repo.query!(
+      "UPDATE comms_photos SET deleted_at = now(), deleted_by_email = 'ops@avantifellows.org' WHERE id = $1",
+      [photo_id]
+    )
+
+    Repo.query!("UPDATE school SET code = 'ERASE2' WHERE id = $1", [scope.school_id])
+    assert {:error, msg} = Dbservice.Schools.delete_school_by_code("ERASE2")
+    assert msg =~ "1 centre photo(s)"
+    school = Repo.get!(Dbservice.Schools.School, scope.school_id)
+    assert {:error, %Ecto.Changeset{}} = Dbservice.Schools.delete_school(school)
+  end
+
   defp place(photo_id) do
     Repo.query!("SELECT school_id, centre_id FROM comms_photos WHERE id = $1", [photo_id]).rows
     |> hd()
