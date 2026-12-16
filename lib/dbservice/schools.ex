@@ -115,9 +115,17 @@ defmodule Dbservice.Schools do
 
   """
   def delete_school(%School{} = school) do
-    school
-    |> school_deletion_changeset()
-    |> Repo.delete()
+    Repo.transaction(fn ->
+      Dbservice.CommsPhotos.erase_deleted_for_school(school.id)
+
+      school
+      |> school_deletion_changeset()
+      |> Repo.delete()
+      |> case do
+        {:ok, deleted} -> deleted
+        {:error, changeset} -> Repo.rollback(changeset)
+      end
+    end)
   end
 
   @doc """
@@ -173,18 +181,42 @@ defmodule Dbservice.Schools do
     session_count =
       Repo.aggregate(school_group_join(GroupSession, school), :count)
 
-    # Centre photos (LMS-owned), deleted ones included: the foreign keys cover every row.
+    # Centre photos (LMS-owned): live ones, and ones deleted too recently to erase
+    # (Dbservice.CommsPhotos); older deleted ones are erased with the school.
+    keep_after =
+      dynamic(
+        [r],
+        is_nil(r.deleted_at) or
+          r.deleted_at >=
+            fragment(
+              "(now() AT TIME ZONE 'UTC') - make_interval(days => ?)",
+              ^Dbservice.CommsPhotos.erase_after_days()
+            )
+      )
+
     photo_count =
-      Repo.one(from(p in "comms_photos", where: p.school_id == ^school.id, select: count(p.id))) +
+      Repo.one(
+        from(p in "comms_photos",
+          where: p.school_id == ^school.id,
+          where: ^keep_after,
+          select: count(p.id)
+        )
+      ) +
         Repo.one(
-          from(e in "comms_photo_events", where: e.school_id == ^school.id, select: count(e.id))
+          from(e in "comms_photo_events",
+            where: e.school_id == ^school.id,
+            where: ^keep_after,
+            select: count(e.id)
+          )
         )
 
     cond do
       photo_count > 0 ->
         {:error,
          "Cannot delete school #{school.code}: #{photo_count} centre photo(s) or event(s) " <>
-           "still reference it"}
+           "still reference it (live, or deleted in the LMS in the last " <>
+           "#{Dbservice.CommsPhotos.erase_after_days()} days); retry once that many days have " <>
+           "passed since deleting them in the LMS"}
 
       enrollment_count > 0 or membership_count > 0 ->
         {:error,
@@ -211,6 +243,9 @@ defmodule Dbservice.Schools do
     group_query = from g in Group, where: g.type == "school" and g.child_id == ^school.id
 
     Ecto.Multi.new()
+    |> Ecto.Multi.run(:erased_photos, fn _repo, _ ->
+      {:ok, Dbservice.CommsPhotos.erase_deleted_for_school(school.id)}
+    end)
     |> Ecto.Multi.delete_all(:groups, group_query)
     |> Ecto.Multi.delete(:school, school_deletion_changeset(school))
     |> Repo.transaction()
@@ -227,11 +262,15 @@ defmodule Dbservice.Schools do
     |> Ecto.Changeset.change()
     |> Ecto.Changeset.foreign_key_constraint(:id,
       name: :comms_photos_school_id_fkey,
-      message: "school has centre photos; delete them in the LMS first"
+      message:
+        "school has centre photos (live, or deleted in the LMS in the last " <>
+          "#{Dbservice.CommsPhotos.erase_after_days()} days); retry once that many days have passed since deleting them in the LMS"
     )
     |> Ecto.Changeset.foreign_key_constraint(:id,
       name: :comms_photo_events_school_id_fkey,
-      message: "school has centre photo events; delete them in the LMS first"
+      message:
+        "school has centre photo events (live, or deleted in the LMS in the last " <>
+          "#{Dbservice.CommsPhotos.erase_after_days()} days); retry once that many days have passed since deleting them in the LMS"
     )
     |> Ecto.Changeset.foreign_key_constraint(:id,
       name: :school_batch_school_id_fkey,
