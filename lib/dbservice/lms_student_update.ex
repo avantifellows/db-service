@@ -73,9 +73,9 @@ defmodule Dbservice.LmsStudentUpdate do
                   ] ++ @family_student_fields
   # Optional details a teacher clears by emptying the box. Without this an
   # erased value would be stored as "", which reads as set-but-empty
-  # everywhere downstream. Only the fields added for #431: `last_name` is
-  # deliberately blanked by the name edit, not cleared.
-  @blankable_fields @contact_user_fields ++ @family_student_fields
+  # everywhere downstream. `last_name` is deliberately blanked by the name edit,
+  # not cleared.
+  @blankable_fields @contact_user_fields ++ @family_student_fields ++ ["annual_family_income"]
   # Ten digits and no leading zero, like the Student's own phone. Checked here
   # as well as in the LMS so a direct call can't store a number nobody can
   # ring. Not narrowed to [6-9]: a parent's number may still be a landline.
@@ -83,16 +83,15 @@ defmodule Dbservice.LmsStudentUpdate do
   # The varchar(255) columns among the editable fields. Postgres raises 22001
   # for an over-long value, which would surface as a 500, so the length is
   # checked here instead. `address` is a TEXT column and needs no cap;
-  # `father_name` predates this change but has the same column and the same
-  # problem.
+  # `father_name` and `annual_family_income` share the same varchar(255) column.
   @length_capped_fields (@contact_user_fields -- ["address"]) ++
-                          @family_student_fields ++ ["father_name"]
+                          @family_student_fields ++ ["father_name", "annual_family_income"]
   @max_text_length 255
   # Contact and household details are collected for physical centres only.
-  # JNV NVS PMU did not ask for them, and HQ has not approved collecting
-  # family income for the Phone-mode cohort (AF LMS #296), every member of
-  # which is an NVS Student. The LMS hides them under that program; this
-  # refuses them, so a direct call cannot write them either.
+  # JNV NVS PMU did not ask for them, and HQ approved Annual Family Income only
+  # for the Phone-mode cohort (AF LMS #645); Monthly Family Income and other
+  # contact/household details remain centre-only. The LMS hides them under that
+  # program; this refuses them, so a direct call cannot write them either.
   @centre_only_fields @contact_user_fields ++ @family_student_fields
   # What a teacher calls these fields, so a message that does reach one reads
   # like the rest of them rather than like a column name.
@@ -117,6 +116,7 @@ defmodule Dbservice.LmsStudentUpdate do
     "guardian_phone" => "Guardian Phone",
     "guardian_profession" => "Guardian Profession",
     "guardian_education_level" => "Guardian Education Level",
+    "annual_family_income" => "Annual Family Income",
     "monthly_family_income" => "Monthly Family Income"
   }
   @locked_fields [
@@ -143,11 +143,13 @@ defmodule Dbservice.LmsStudentUpdate do
   @editable_fields @user_fields ++ @student_fields ++ ["grade"]
   @backfill_fields ["pen_number", "g10_roll_no"]
   @deferred_identifier_fields @backfill_fields ++ ["annual_family_income"]
-  # Monthly income is family income too (AF LMS #296). The NVS gate keys on
-  # the program, so a cohort Student also in a centre program could otherwise
-  # have it written under that program. Not a backfill field, so it stays out
-  # of the approved-mode backfill trigger.
-  @phone_mode_locked_fields @deferred_identifier_fields ++ ["monthly_family_income"]
+  # HQ approved Annual Family Income only (AF LMS #645); PEN, Grade 10 Roll no,
+  # and Monthly Family Income stay refused for the phone-registered cohort in
+  # phone mode. The NVS gate keys on the program, so a cohort Student also in a
+  # centre program could otherwise have monthly_family_income written under that
+  # program. Monthly income is not a backfill field, so it stays out of the
+  # approved-mode backfill trigger.
+  @phone_mode_locked_fields @backfill_fields ++ ["monthly_family_income"]
 
   def update(student_pk_id, params) do
     with :ok <- LmsStudentRegistrationMode.validate(params) do
@@ -221,7 +223,12 @@ defmodule Dbservice.LmsStudentUpdate do
   end
 
   defp reject_unsupported_fields(params) do
-    allowed = @metadata_fields ++ @editable_fields ++ @locked_fields
+    nvs_fields =
+      if to_int(params["program_id"]) == @nvs_program_id,
+        do: LmsStudentIngestion.g10_percentage_fields(),
+        else: []
+
+    allowed = @metadata_fields ++ @editable_fields ++ @locked_fields ++ nvs_fields
 
     case params |> Map.keys() |> Enum.reject(&(&1 in allowed)) |> Enum.sort() do
       [] ->
@@ -234,6 +241,7 @@ defmodule Dbservice.LmsStudentUpdate do
 
   defp validate_canonical_inputs(params) do
     with :ok <- validate_board_input(params),
+         :ok <- validate_g10_percentage_inputs(params),
          :ok <- validate_gender_input(params),
          :ok <- validate_text_lengths(params),
          :ok <- validate_contact_phone_inputs(params),
@@ -353,12 +361,44 @@ defmodule Dbservice.LmsStudentUpdate do
 
   defp validate_board_input(params) when not is_map_key(params, "g10_board"), do: :ok
 
-  defp validate_board_input(%{"g10_board" => board}) when board in ~w(CBSE Others), do: :ok
+  defp validate_board_input(%{"g10_board" => board}) do
+    if LmsStudentIngestion.valid_g10_board?(board), do: :ok, else: invalid_g10_board_error()
+  end
 
-  defp validate_board_input(_params),
-    do:
-      {:error,
-       error("invalid_g10_board", "Grade 10 Board must be CBSE or Others", 422, ["g10_board"])}
+  defp invalid_g10_board_error do
+    {:error,
+     error(
+       "invalid_g10_board",
+       "Grade 10 Board must be one of the listed boards",
+       422,
+       ["g10_board"]
+     )}
+  end
+
+  defp validate_g10_percentage_inputs(params) do
+    Enum.reduce_while(LmsStudentIngestion.g10_percentage_fields(), :ok, fn field, _acc ->
+      case Map.fetch(params, field) do
+        :error ->
+          {:cont, :ok}
+
+        {:ok, value} ->
+          case LmsStudentIngestion.parse_g10_percentage(value) do
+            {:ok, _normalized} ->
+              {:cont, :ok}
+
+            :error ->
+              {:halt,
+               {:error,
+                error(
+                  "invalid_g10_percentage",
+                  LmsStudentIngestion.g10_percentage_error_message(field),
+                  422,
+                  [field]
+                )}}
+          end
+      end
+    end)
+  end
 
   defp trim_g10_board(%{"g10_board" => board} = params) when is_binary(board),
     do: Map.put(params, "g10_board", String.trim(board))
@@ -803,8 +843,9 @@ defmodule Dbservice.LmsStudentUpdate do
     end
   end
 
-  defp validate_g10_board(student, %{"g10_board" => nil}) do
-    canonical_roll = LmsStudentIngestion.normalize_g10_roll(student.g10_roll_no, nil)
+  defp validate_g10_board(student, %{"g10_board" => board})
+       when is_nil(board) or is_binary(board) do
+    canonical_roll = LmsStudentIngestion.normalize_g10_roll(student.g10_roll_no, board)
 
     if student.g10_roll_no in [nil, ""] or
          (Regex.match?(~r/^[A-Z0-9]{4,10}$/, student.g10_roll_no) and
@@ -821,12 +862,7 @@ defmodule Dbservice.LmsStudentUpdate do
     end
   end
 
-  defp validate_g10_board(_student, _params),
-    do:
-      {:error,
-       error("invalid_g10_board", "Grade 10 Board must be CBSE or Others", 422, [
-         "g10_board"
-       ])}
+  defp validate_g10_board(_student, _params), do: invalid_g10_board_error()
 
   defp enrollment_plan(student, params, cohort?) do
     current_grade = current_grade_number(student)
@@ -1048,7 +1084,7 @@ defmodule Dbservice.LmsStudentUpdate do
       end)
       |> Kernel.++(
         params
-        |> Map.take(@student_fields)
+        |> Map.take(student_fields())
         |> Enum.map(fn {field, new} ->
           old = Map.get(student, String.to_existing_atom(field))
           {field, old_new(audit_value(field, old), audit_value(field, new))}
@@ -1096,7 +1132,7 @@ defmodule Dbservice.LmsStudentUpdate do
   defp update_student(student, params, plan, cohort?) do
     attrs =
       params
-      |> Map.take(@student_fields)
+      |> Map.take(student_fields())
       |> Map.merge(plan.student_attrs)
       |> Map.merge(phone_student_attrs(params, cohort?))
 
@@ -1330,9 +1366,27 @@ defmodule Dbservice.LmsStudentUpdate do
     end)
   end
 
+  defp student_fields, do: @student_fields ++ LmsStudentIngestion.g10_percentage_fields()
+
+  defp normalize_g10_percentages(params) do
+    Enum.reduce(LmsStudentIngestion.g10_percentage_fields(), params, fn field, acc ->
+      case Map.fetch(acc, field) do
+        {:ok, value} ->
+          case LmsStudentIngestion.parse_g10_percentage(value) do
+            {:ok, normalized} -> Map.put(acc, field, normalized)
+            :error -> acc
+          end
+
+        :error ->
+          acc
+      end
+    end)
+  end
+
   defp normalize_params(params) do
     params
     |> blank_to_nil()
+    |> normalize_g10_percentages()
     |> then(fn
       %{"gender" => "Others"} = params -> Map.put(params, "gender", "Other")
       params -> params
