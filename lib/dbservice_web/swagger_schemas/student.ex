@@ -431,12 +431,12 @@ defmodule DbserviceWeb.SwaggerSchema.Student do
 
             percentage_in_grade_10_math(
               :string,
-              "Grade 10 Maths percentage (whole number from 0 to 100); accepted for JNV NVS (program 64) only"
+              "Grade 10 Maths percentage (whole number from 0 to 100); accepted for JNV NVS (program 64) only; cannot be cleared (blank or null gets a 422)"
             )
 
             percentage_in_grade_10_science(
               :string,
-              "Grade 10 Science percentage (whole number from 0 to 100); accepted for JNV NVS (program 64) only"
+              "Grade 10 Science percentage (whole number from 0 to 100); accepted for JNV NVS (program 64) only; cannot be cleared (blank or null gets a 422)"
             )
 
             tshirt_size(:string, "T-shirt size (XXS to XXXL); blank clears it")
