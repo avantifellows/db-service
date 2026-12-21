@@ -24,7 +24,7 @@ defmodule Dbservice.AiTestInsightsSchemaTest do
              ["id", "bigint", nil, "NO", "nextval('ai_test_insight_requests_id_seq'::regclass)"],
              ["request_key", "text", nil, "NO", nil],
              ["student_id", "bigint", nil, "NO", nil],
-             ["school_id", "bigint", nil, "NO", nil],
+             ["school_id", "bigint", nil, "YES", nil],
              ["program_id", "bigint", nil, "NO", nil],
              ["academic_year", "text", nil, "NO", nil],
              ["requested_by_user_id", "bigint", nil, "NO", nil],
@@ -37,7 +37,8 @@ defmodule Dbservice.AiTestInsightsSchemaTest do
              ["started_at", ts, 0, "YES", nil],
              ["finished_at", ts, 0, "YES", nil],
              ["inserted_at", ts, 0, "NO", @utc_now],
-             ["updated_at", ts, 0, "NO", @utc_now]
+             ["updated_at", ts, 0, "NO", @utc_now],
+             ["source", "text", nil, "NO", "'ai_test_insights'::text"]
            ]
   end
 
@@ -93,14 +94,16 @@ defmodule Dbservice.AiTestInsightsSchemaTest do
            ]
   end
 
-  test "Insight Requests have exactly the six named CHECK constraints" do
+  test "Insight Requests have exactly the eight named CHECK constraints" do
     assert check_names(@requests) == [
              "ati_requests_academic_year_check",
              "ati_requests_lifecycle_check",
              "ati_requests_notes_snapshot_check",
              "ati_requests_outcome_code_check",
              "ati_requests_request_key_check",
-             "ati_requests_selected_test_ids_check"
+             "ati_requests_school_required_check",
+             "ati_requests_selected_test_ids_check",
+             "ati_requests_source_check"
            ]
   end
 
