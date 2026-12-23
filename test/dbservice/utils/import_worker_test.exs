@@ -255,6 +255,61 @@ defmodule Dbservice.DataImport.ImportWorkerTest do
              }
     end
 
+    test "merges the Metadata column into existing batch metadata", %{batch_id: batch_id} do
+      batch = Dbservice.Batches.get_batch!(batch_id)
+
+      assert {:ok, _batch} =
+               Dbservice.Batches.update_batch(batch, %{
+                 metadata: %{"grade" => 11, "stream" => "engineering", "is_parent_batch" => true}
+               })
+
+      import_record =
+        batch_metadata_import(
+          ~s(Batch ID,Name,Metadata\nTEST_BATCH_001,Updated Batch,"{""grade"": 12, ""gurukul_config"": {""a"": 1}}"\n)
+        )
+
+      assert :ok = perform_job(ImportWorker, %{"id" => import_record.id})
+
+      assert Dbservice.Batches.get_batch!(batch_id).metadata == %{
+               "grade" => 12,
+               "stream" => "engineering",
+               "is_parent_batch" => true,
+               "gurukul_config" => %{"a" => 1}
+             }
+    end
+
+    test "sets metadata on a new batch, with Is Parent Batch winning over the JSON" do
+      import_record =
+        batch_metadata_import(
+          ~s(Batch ID,Name,Is Parent Batch,Metadata\nTEST_BATCH_META,New Batch,TRUE,"{""grade"": 12, ""is_parent_batch"": false}"\n)
+        )
+
+      assert :ok = perform_job(ImportWorker, %{"id" => import_record.id})
+
+      assert Dbservice.Batches.get_batch_by_batch_id_nil("TEST_BATCH_META").metadata == %{
+               "grade" => 12,
+               "is_parent_batch" => true
+             }
+    end
+
+    test "fails the row when Metadata is not a JSON object", %{batch_id: batch_id} do
+      before = Dbservice.Batches.get_batch!(batch_id)
+
+      for bad <- ["{grade: 12}", "[1]"] do
+        import_record =
+          batch_metadata_import("Batch ID,Name,Metadata\nTEST_BATCH_001,Updated Batch,#{bad}\n")
+
+        perform_job(ImportWorker, %{"id" => import_record.id})
+
+        assert [error | _] = DataImport.get_import!(import_record.id).error_details
+        assert inspect(error) =~ "Metadata must be a valid JSON object"
+      end
+
+      unchanged = Dbservice.Batches.get_batch!(batch_id)
+      assert unchanged.name == before.name
+      assert unchanged.metadata == before.metadata
+    end
+
     test "handles import with invalid data gracefully" do
       # Create test CSV file with invalid data
       csv_content = invalid_student_csv_content()
@@ -637,5 +692,10 @@ defmodule Dbservice.DataImport.ImportWorkerTest do
       })
 
     batch
+  end
+
+  defp batch_metadata_import(csv) do
+    filename = create_test_csv("batch_metadata_import.csv", csv)
+    import_fixture(%{filename: filename, type: "batch_addition", status: "pending"})
   end
 end

@@ -902,7 +902,7 @@ defmodule Dbservice.Constants.Mappings do
       optional: ["program_addition"],
       type: :map
     },
-    # Batch addition (sheet: Batch ID, Name, Contact hours per week, Parent Batch ID, Start Date, End Date, Is Parent Batch, Program Name, Auth Group)
+    # Batch addition (sheet: Batch ID, Name, Contact hours per week, Parent Batch ID, Start Date, End Date, Is Parent Batch, Metadata, Program Name, Auth Group)
     "Batch ID" => %{
       db_field: "batch_id",
       required: [],
@@ -938,6 +938,12 @@ defmodule Dbservice.Constants.Mappings do
       required: [],
       optional: ["batch_addition"],
       type: :boolean
+    },
+    "Metadata" => %{
+      db_field: "metadata",
+      required: [],
+      optional: ["batch_addition"],
+      type: :map
     },
     "Auth Group" => %{
       db_field: "auth_group",

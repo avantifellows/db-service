@@ -1311,7 +1311,7 @@ defmodule Dbservice.DataImport.ImportWorker do
 
   defp process_batch_addition_record(record) do
     with {:ok, name} <- validate_batch_name(record["name"]),
-         metadata <- batch_metadata_from_record(record),
+         {:ok, metadata} <- batch_metadata_from_record(record),
          attrs <- build_batch_attrs(record, name, metadata),
          result <- create_or_update_batch(attrs) do
       format_batch_result(result)
@@ -1329,11 +1329,31 @@ defmodule Dbservice.DataImport.ImportWorker do
 
   defp validate_batch_name(_), do: {:error, "Name is required for batch addition"}
 
+  # The "Is Parent Batch" column wins over an is_parent_batch key in the Metadata JSON.
   defp batch_metadata_from_record(record) do
-    case record["is_parent_batch"] do
-      true -> %{"is_parent_batch" => true}
-      false -> %{"is_parent_batch" => false}
-      _ -> %{}
+    with {:ok, metadata} <- parse_batch_metadata(record["metadata"]) do
+      case record["is_parent_batch"] do
+        value when is_boolean(value) -> {:ok, Map.put(metadata, "is_parent_batch", value)}
+        _ -> {:ok, metadata}
+      end
+    end
+  end
+
+  # Bad JSON fails the row rather than being skipped, so a typo in the sheet is not
+  # mistaken for a successful update.
+  defp parse_batch_metadata(raw) when is_binary(raw) do
+    case String.trim(raw) do
+      "" -> {:ok, %{}}
+      trimmed -> decode_batch_metadata(trimmed)
+    end
+  end
+
+  defp parse_batch_metadata(_), do: {:ok, %{}}
+
+  defp decode_batch_metadata(json) do
+    case Jason.decode(json) do
+      {:ok, %{} = metadata} -> {:ok, metadata}
+      _ -> {:error, "Metadata must be a valid JSON object"}
     end
   end
 
