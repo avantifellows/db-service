@@ -583,15 +583,26 @@ defmodule Dbservice.Users do
 
   """
   def delete_student(%Student{} = student) do
-    # A student with a centre-photos portrait (comms_photos, LMS-owned) is refused: the
-    # photo's files in S3 must be removed deliberately first.
-    student
-    |> Ecto.Changeset.change()
-    |> Ecto.Changeset.foreign_key_constraint(:id,
-      name: :comms_photos_student_id_fkey,
-      message: "student has centre photos; delete them in the LMS first"
-    )
-    |> Repo.delete()
+    # Portraits the LMS deleted over a week ago are erased first (Dbservice.CommsPhotos). A
+    # live portrait, or one deleted more recently, still refuses the delete: its files in S3
+    # are removed deliberately, and the CRM needs a week to erase its copy.
+    Repo.transaction(fn ->
+      Dbservice.CommsPhotos.erase_deleted_for_student(student.id)
+
+      student
+      |> Ecto.Changeset.change()
+      |> Ecto.Changeset.foreign_key_constraint(:id,
+        name: :comms_photos_student_id_fkey,
+        message:
+          "student has centre photos (live, or deleted in the LMS in the last " <>
+            "#{Dbservice.CommsPhotos.erase_after_days()} days); retry once that many days have passed since deleting them in the LMS"
+      )
+      |> Repo.delete()
+      |> case do
+        {:ok, deleted} -> deleted
+        {:error, changeset} -> Repo.rollback(changeset)
+      end
+    end)
   end
 
   @doc """
