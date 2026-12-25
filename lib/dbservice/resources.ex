@@ -641,6 +641,106 @@ defmodule Dbservice.Resources do
 
   def create_resource_curriculums_for_resource(_resource, _params), do: :ok
 
+  @doc """
+  Adds the resource_curriculum, resource_chapter and resource_topic rows that `params`
+  asks for and the resource does not have yet. Rows already there are left alone and
+  nothing is removed, so the same link can sit under several curricula (issue #894).
+
+  A curriculum row counts as present when one with the same curriculum, grade and
+  subject exists. Takes the same params as create (`curriculum_grades`, `subject_id`,
+  `difficulty_level`, `chapter_id`, `topic_ids` / `topic_id`).
+  Returns `:ok` or `{:error, reason}`.
+  """
+  def add_missing_resource_links(%Resource{} = resource, params) when is_map(params) do
+    with :ok <- add_missing_resource_curriculums(resource, params),
+         :ok <- add_missing_resource_chapter(resource, params["chapter_id"]) do
+      add_missing_resource_topics(resource, params)
+    end
+  end
+
+  defp add_missing_resource_curriculums(resource, params) do
+    subject_id = normalize_chapter_topic_id(params["subject_id"])
+
+    existing =
+      resource.id
+      |> Dbservice.ResourceCurriculums.list_resource_curriculums_by_resource_id()
+      |> MapSet.new(&{&1.curriculum_id, &1.grade_id, &1.subject_id})
+
+    missing =
+      params
+      |> Map.get("curriculum_grades")
+      |> List.wrap()
+      |> Enum.uniq_by(&curriculum_grade_key(&1, subject_id))
+      |> Enum.reject(&MapSet.member?(existing, curriculum_grade_key(&1, subject_id)))
+
+    create_resource_curriculums_for_resource(
+      resource,
+      Map.put(params, "curriculum_grades", missing)
+    )
+  end
+
+  defp curriculum_grade_key(cg, subject_id) do
+    {normalize_chapter_topic_id(cg["curriculum_id"] || cg[:curriculum_id]),
+     normalize_chapter_topic_id(cg["grade_id"] || cg[:grade_id]), subject_id}
+  end
+
+  defp add_missing_resource_chapter(resource, chapter_id) do
+    case normalize_chapter_topic_id(chapter_id) do
+      nil ->
+        :ok
+
+      chapter_id ->
+        exists? =
+          Repo.exists?(
+            from(rc in ResourceChapter,
+              where: rc.resource_id == ^resource.id and rc.chapter_id == ^chapter_id
+            )
+          )
+
+        if exists?,
+          do: :ok,
+          else:
+            ok_or_error(
+              Dbservice.ResourceChapters.create_resource_chapter(%{
+                resource_id: resource.id,
+                chapter_id: chapter_id
+              })
+            )
+    end
+  end
+
+  # `topic_ids` wins over the legacy singular `topic_id`, as on create.
+  defp add_missing_resource_topics(resource, params) do
+    topic_ids =
+      case params do
+        %{"topic_ids" => topic_ids} when is_list(topic_ids) -> normalize_topic_ids(topic_ids)
+        %{"topic_id" => topic_id} -> normalize_topic_ids([topic_id])
+        _ -> []
+      end
+
+    existing =
+      MapSet.new(
+        Repo.all(
+          from(rt in ResourceTopic, where: rt.resource_id == ^resource.id, select: rt.topic_id)
+        )
+      )
+
+    topic_ids
+    |> Enum.reject(&MapSet.member?(existing, &1))
+    |> Enum.reduce_while(:ok, fn topic_id, :ok ->
+      case Dbservice.ResourceTopics.create_resource_topic(%{
+             resource_id: resource.id,
+             topic_id: topic_id
+           }) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp ok_or_error({:ok, _}), do: :ok
+  defp ok_or_error({:error, reason}), do: {:error, reason}
+
   # Resource types that must always carry a grade. Every other type may be created or
   # updated without a `grade_id` (resources under grade-less curricula like CA / CLAT).
   @grade_required_resource_types ["problem", "test"]
