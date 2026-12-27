@@ -38,20 +38,37 @@ defmodule DbserviceWeb.AdminAuth do
   end
 
   def on_mount(:ensure_admin_authenticated, _params, session, socket) do
+    verify_session_mount(session, socket, "/imports")
+  end
+
+  def on_mount(:ensure_dashboard_authenticated, _params, session, socket) do
+    verify_session_mount(session, socket, "/dashboard")
+  end
+
+  def credential_fingerprint(user, pass) when is_binary(user) and is_binary(pass) do
+    message = "admin_auth:#{byte_size(user)}:#{user}:#{pass}"
+
+    :hmac
+    |> :crypto.mac(:sha256, signing_secret(), message)
+    |> Base.encode64()
+  end
+
+  defp verify_session_mount(session, socket, redirect_to) do
     with {:ok, user, pass} <- configured_credentials(),
          fp when is_binary(fp) and fp != "" <- Map.get(session, @session_fingerprint_key),
          true <- Plug.Crypto.secure_compare(fp, credential_fingerprint(user, pass)) do
       {:cont, socket}
     else
       _ ->
-        {:halt, LiveView.redirect(socket, to: "/imports")}
+        {:halt, LiveView.redirect(socket, to: redirect_to)}
     end
   end
 
-  def credential_fingerprint(user, pass) when is_binary(user) and is_binary(pass) do
-    :sha256
-    |> :crypto.hash("#{user}:#{pass}")
-    |> Base.encode64()
+  defp signing_secret do
+    case DbserviceWeb.Endpoint.config(:secret_key_base) do
+      secret when is_binary(secret) and secret != "" -> secret
+      _ -> raise "DbserviceWeb.Endpoint :secret_key_base must be configured"
+    end
   end
 
   defp maybe_put_session_fingerprint(conn, fp) do

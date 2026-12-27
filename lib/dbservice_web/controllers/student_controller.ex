@@ -631,11 +631,30 @@ defmodule DbserviceWeb.StudentController do
           "student_id" => student_id,
           "verification_params" => verification_params
         } = params
-      ) do
+      )
+      when is_binary(student_id) and is_map(verification_params) do
     # The auth group may travel inside verification_params rather than at the top
     # level; without it the lookup is unscoped and a shared student_id cannot resolve.
-    lookup_params = Map.merge(params, verification_params_map(verification_params))
+    lookup_params = Map.merge(params, verification_params)
 
+    case validate_lookup_auth_group_id(lookup_params) do
+      :error ->
+        conn
+        |> put_status(:ok)
+        |> json(%{is_verified: false})
+
+      {:ok, normalized_lookup_params} ->
+        verify_student_lookup(conn, student_id, normalized_lookup_params, verification_params)
+    end
+  end
+
+  def verify_student(conn, _params) do
+    conn
+    |> put_status(:bad_request)
+    |> json(%{error: "Invalid verification request"})
+  end
+
+  defp verify_student_lookup(conn, student_id, lookup_params, verification_params) do
     case get_student_and_user(student_id, lookup_params) do
       {:ok, student, user} ->
         student_exists = verify_student_and_user_data(student, user, verification_params)
@@ -659,8 +678,29 @@ defmodule DbserviceWeb.StudentController do
     end
   end
 
-  defp verification_params_map(params) when is_map(params), do: params
-  defp verification_params_map(_params), do: %{}
+  defp validate_lookup_auth_group_id(params) do
+    case Map.get(params, "auth_group_id") do
+      id when is_nil(id) or id == "" ->
+        {:ok, params}
+
+      id ->
+        case parse_int(id) do
+          {:ok, parsed_id} -> {:ok, Map.put(params, "auth_group_id", parsed_id)}
+          :error -> :error
+        end
+    end
+  end
+
+  defp parse_int(value) when is_integer(value), do: {:ok, value}
+
+  defp parse_int(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {int, ""} -> {:ok, int}
+      _ -> :error
+    end
+  end
+
+  defp parse_int(_value), do: :error
 
   defp get_student_and_user(student_id, auth_group_params) do
     case Users.get_student_by_student_id(student_id, auth_group_params) do
@@ -689,15 +729,13 @@ defmodule DbserviceWeb.StudentController do
     "email" => {:user, :email},
     "gender" => {:user, :gender},
     "apaar_id" => {:student, :apaar_id},
-    "grade" => {:student, :grade},
     "grade_id" => {:student, :grade_id},
     "father_name" => {:student, :father_name},
     "mother_name" => {:student, :mother_name},
     "category" => {:student, :category},
     "stream" => {:student, :stream},
-    "board_medium" => {:student, :board_medium},
-    "school_medium" => {:student, :school_medium},
-    "student_id" => {:student, :student_id}
+    "board_stream" => {:student, :board_stream},
+    "school_medium" => {:student, :school_medium}
   }
 
   @doc false
@@ -737,26 +775,28 @@ defmodule DbserviceWeb.StudentController do
 
   defp verify_date_of_birth(_user_dob, _value), do: false
 
+  defp match_struct_field(_record, _field, nil), do: false
+
   defp match_struct_field(record, field, value) do
     case Map.fetch(record, field) do
-      {:ok, actual} -> actual == value
-      :error -> false
+      {:ok, actual} when not is_nil(actual) -> actual == value
+      _ -> false
     end
   end
 
   def verify_auth_group(user_id, auth_group_id) do
-    case Groups.get_group_by_child_id_and_type(auth_group_id, "auth_group") do
-      nil ->
-        false
-
-      group ->
-        case GroupUsers.get_group_user_by_user_id_and_group_id(user_id, group.id) do
+    case parse_int(auth_group_id) do
+      {:ok, parsed_id} ->
+        case Groups.get_group_by_child_id_and_type(parsed_id, "auth_group") do
           nil ->
             false
 
-          _group_user ->
-            true
+          group ->
+            not is_nil(GroupUsers.get_group_user_by_user_id_and_group_id(user_id, group.id))
         end
+
+      :error ->
+        false
     end
   end
 

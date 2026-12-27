@@ -213,13 +213,19 @@ defmodule DbserviceWeb.StudentControllerTest do
       assert %{"is_verified" => false} = json_response(conn, 200)
     end
 
-    test "rejects unknown or internal keys and malformed date_of_birth without 500", %{conn: conn} do
+    test "rejects unknown or internal keys, nil values, tautological student_id, and malformed inputs without 500",
+         %{conn: conn} do
       {_user, student} = student_fixture(%{student_id: "VERIFY-HARDENED"})
 
       for bad_params <- [
             %{"__struct__" => "Elixir.Dbservice.Users.Student"},
             %{"nonexistent_atom_12345" => "value"},
-            %{"date_of_birth" => "not-a-valid-date"}
+            %{"date_of_birth" => "not-a-valid-date"},
+            %{"email" => nil},
+            %{"student_id" => student.student_id},
+            %{"auth_group_id" => nil},
+            %{"auth_group_id" => ""},
+            %{"auth_group_id" => "not_an_int"}
           ] do
         conn =
           post(conn, ~p"/api/student/verify-student", %{

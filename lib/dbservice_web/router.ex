@@ -10,8 +10,8 @@ defmodule DbserviceWeb.Router do
   end
 
   pipeline :api do
-    plug(:accepts, ["json"])
     plug(DbserviceWeb.AuthenticationMiddleware)
+    plug(:accepts, ["json"])
   end
 
   pipeline :browser do
@@ -358,7 +358,11 @@ defmodule DbserviceWeb.Router do
     scope "/" do
       pipe_through([:fetch_session, :protect_from_forgery, :dashboard_auth])
 
-      live_dashboard("/dashboard", metrics: DbserviceWeb.Telemetry, ecto_repos: [Dbservice.Repo])
+      live_dashboard("/dashboard",
+        metrics: DbserviceWeb.Telemetry,
+        ecto_repos: [Dbservice.Repo],
+        on_mount: [{DbserviceWeb.AdminAuth, :ensure_dashboard_authenticated}]
+      )
     end
   end
 
