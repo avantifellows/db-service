@@ -504,30 +504,35 @@ defmodule Dbservice.DataImport do
     end
   end
 
-  defp extract_sheet_info(url) do
-    # First extract the sheet ID
+  @sheet_id_regex ~r/\A[a-zA-Z0-9_-]+\z/
+
+  @doc """
+  Extracts and validates a Google Sheets ID and optional `gid` from a sheet URL or raw ID.
+  """
+  def extract_sheet_info(url) when is_binary(url) do
     sheet_id =
-      cond do
-        Regex.match?(~r/spreadsheets\/d\/([a-zA-Z0-9-_]+)/, url) ->
-          [[_, id]] = Regex.scan(~r/spreadsheets\/d\/([a-zA-Z0-9-_]+)/, url)
+      case Regex.run(~r/spreadsheets\/d\/([^\/?#]+)/, url) do
+        [_, id] ->
           id
 
-        Regex.match?(~r/id=([a-zA-Z0-9-_]+)/, url) ->
-          [[_, id]] = Regex.scan(~r/id=([a-zA-Z0-9-_]+)/, url)
-          id
-
-        true ->
-          String.trim(url)
+        nil ->
+          case Regex.run(~r/(?:\A|[?&])id=([^&#]+)/, url) do
+            [_, id] -> id
+            nil -> String.trim(url)
+          end
       end
 
-    # Extract gid - prefer query parameter over fragment
     gid = extract_gid_from_url(url)
 
-    if is_binary(sheet_id) and byte_size(sheet_id) > 0 do
+    if Regex.match?(@sheet_id_regex, sheet_id) do
       {:ok, sheet_id, gid}
     else
       {:error, "Invalid sheet ID: #{inspect(sheet_id)}"}
     end
+  end
+
+  def extract_sheet_info(other) do
+    {:error, "Invalid sheet ID: #{inspect(other)}"}
   end
 
   # Extract gid from URL, safely handling cases with multiple gid occurrences

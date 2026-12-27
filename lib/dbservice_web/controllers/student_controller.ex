@@ -681,27 +681,67 @@ defmodule DbserviceWeb.StudentController do
     end
   end
 
-  defp verify_student_and_user_data(student, user, verification_params) do
+  @allowed_verification_fields %{
+    "first_name" => {:user, :first_name},
+    "last_name" => {:user, :last_name},
+    "phone" => {:user, :phone},
+    "whatsapp_phone" => {:user, :whatsapp_phone},
+    "email" => {:user, :email},
+    "gender" => {:user, :gender},
+    "apaar_id" => {:student, :apaar_id},
+    "grade" => {:student, :grade},
+    "grade_id" => {:student, :grade_id},
+    "father_name" => {:student, :father_name},
+    "mother_name" => {:student, :mother_name},
+    "category" => {:student, :category},
+    "stream" => {:student, :stream},
+    "board_medium" => {:student, :board_medium},
+    "school_medium" => {:student, :school_medium},
+    "student_id" => {:student, :student_id}
+  }
+
+  @doc false
+  def verify_student_and_user_data(_student, _user, verification_params)
+      when not is_map(verification_params) or map_size(verification_params) == 0 do
+    false
+  end
+
+  def verify_student_and_user_data(student, user, verification_params) do
     Enum.all?(verification_params, fn {key, value} ->
-      cond do
-        key == "auth_group_id" ->
-          verify_auth_group(user.id, value)
-
-        key == "date_of_birth" ->
-          user_dob = Map.get(user, String.to_existing_atom(key))
-          parsed_value = Date.from_iso8601!(value)
-          Date.compare(user_dob, parsed_value) == :eq
-
-        Map.has_key?(student, String.to_existing_atom(key)) ->
-          Map.get(student, String.to_existing_atom(key)) == value
-
-        Map.has_key?(user, String.to_existing_atom(key)) ->
-          Map.get(user, String.to_existing_atom(key)) == value
-
-        true ->
-          false
-      end
+      verify_param(student, user, key, value)
     end)
+  end
+
+  defp verify_param(_student, user, "auth_group_id", value) do
+    verify_auth_group(user.id, value)
+  end
+
+  defp verify_param(_student, user, "date_of_birth", value) do
+    verify_date_of_birth(user.date_of_birth, value)
+  end
+
+  defp verify_param(student, user, key, value) do
+    case Map.get(@allowed_verification_fields, key) do
+      {:student, field} -> match_struct_field(student, field, value)
+      {:user, field} -> match_struct_field(user, field, value)
+      nil -> false
+    end
+  end
+
+  defp verify_date_of_birth(%Date{} = user_dob, value) when is_binary(value) do
+    case Date.from_iso8601(value) do
+      {:ok, parsed_value} -> Date.compare(user_dob, parsed_value) == :eq
+      {:error, _} -> false
+    end
+  end
+
+  defp verify_date_of_birth(_user_dob, _value), do: false
+
+  defp match_struct_field(record, field, value) do
+    case Map.fetch(record, field) do
+      {:ok, actual} -> actual == value
+      :error -> false
+    end
   end
 
   def verify_auth_group(user_id, auth_group_id) do

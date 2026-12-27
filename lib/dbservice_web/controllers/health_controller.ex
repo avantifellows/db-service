@@ -27,7 +27,7 @@ defmodule DbserviceWeb.HealthController do
         |> json(%{status: "ok"})
 
       {:error, reason} ->
-        # This endpoint is public (see AuthenticationMiddlewarePlug @public_paths),
+        # This endpoint is public (routed through :public_api),
         # so don't leak DB internals to the caller — log them server-side instead.
         Logger.error("Readiness check failed: #{inspect(reason)}")
 

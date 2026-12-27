@@ -4,10 +4,14 @@ defmodule DbserviceWeb.Router do
 
   import Dotenvy
   import Phoenix.LiveView.Router
-  import Plug.Conn
+
+  pipeline :public_api do
+    plug(:accepts, ["json"])
+  end
 
   pipeline :api do
     plug(:accepts, ["json"])
+    plug(DbserviceWeb.AuthenticationMiddleware)
   end
 
   pipeline :browser do
@@ -20,23 +24,22 @@ defmodule DbserviceWeb.Router do
   end
 
   pipeline :dashboard_auth do
-    plug(:admin_basic_auth)
+    plug(DbserviceWeb.AdminAuth, :require_basic_auth)
   end
 
+  # Protected admin UI, CSV templates, and import submission endpoints (basic auth)
   scope "/", DbserviceWeb do
-    pipe_through(:browser)
+    pipe_through([:browser, :dashboard_auth])
 
-    live("/imports", ImportLive.Index)
-    live("/imports/new", ImportLive.New)
-    live("/imports/:id", ImportLive.Show)
+    live_session :admin_imports,
+      on_mount: [{DbserviceWeb.AdminAuth, :ensure_admin_authenticated}] do
+      live("/imports", ImportLive.Index)
+      live("/imports/new", ImportLive.New)
+      live("/imports/:id", ImportLive.Show)
+    end
 
     # Add route for CSV template downloads
     get("/templates/:type/download", TemplateController, :download_csv_template)
-  end
-
-  # Protected endpoints (basic auth) for dropout, archive, re-enrollment, auth group, product, program, batch imports
-  scope "/", DbserviceWeb do
-    pipe_through([:browser, :dashboard_auth])
 
     post("/imports/dropout", ImportController, :create_dropout_import)
     post("/imports/archive", ImportController, :create_archive_import)
@@ -62,11 +65,17 @@ defmodule DbserviceWeb.Router do
     )
   end
 
+  # Public health probes exempt from bearer-token auth (ALB target group
+  # health check and external DB-readiness monitors cannot inject a token).
   scope "/api", DbserviceWeb do
-    pipe_through(:api)
+    pipe_through(:public_api)
 
     get("/health", HealthController, :index)
     get("/health/ready", HealthController, :ready)
+  end
+
+  scope "/api", DbserviceWeb do
+    pipe_through(:api)
 
     post(
       "/holistic-mentorship/prompt-configurations",
@@ -304,12 +313,26 @@ defmodule DbserviceWeb.Router do
     end
   end
 
-  scope "/docs/swagger" do
-    forward("/", PhoenixSwagger.Plug.SwaggerUI,
-      otp_app: :dbservice,
-      swagger_file: "swagger.json",
-      opts: [disable_validator: true]
-    )
+  if Mix.env() in [:dev, :test] do
+    scope "/docs/swagger" do
+      forward("/", PhoenixSwagger.Plug.SwaggerUI,
+        otp_app: :dbservice,
+        swagger_file: "swagger.json",
+        opts: [disable_validator: true]
+      )
+    end
+  end
+
+  if Mix.env() == :prod do
+    scope "/docs/swagger" do
+      pipe_through([:dashboard_auth])
+
+      forward("/", PhoenixSwagger.Plug.SwaggerUI,
+        otp_app: :dbservice,
+        swagger_file: "swagger.json",
+        opts: [disable_validator: true]
+      )
+    end
   end
 
   # Enables LiveDashboard only for development
@@ -337,15 +360,6 @@ defmodule DbserviceWeb.Router do
 
       live_dashboard("/dashboard", metrics: DbserviceWeb.Telemetry, ecto_repos: [Dbservice.Repo])
     end
-  end
-
-  defp admin_basic_auth(conn, _opts) do
-    source(["config/.env", System.get_env()])
-
-    username = env!("DASHBOARD_USER", :string!)
-    password = env!("DASHBOARD_PASS", :string!)
-
-    Plug.BasicAuth.basic_auth(conn, username: username, password: password)
   end
 
   # Enables the Swoosh mailbox preview in development.

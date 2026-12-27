@@ -200,6 +200,36 @@ defmodule DbserviceWeb.StudentControllerTest do
       assert %{"error" => message} = json_response(conn, 409)
       assert message =~ "VERIFY-SHARED"
     end
+
+    test "returns is_verified: false for empty verification_params", %{conn: conn} do
+      {_user, student} = student_fixture(%{student_id: "VERIFY-EMPTY"})
+
+      conn =
+        post(conn, ~p"/api/student/verify-student", %{
+          "student_id" => student.student_id,
+          "verification_params" => %{}
+        })
+
+      assert %{"is_verified" => false} = json_response(conn, 200)
+    end
+
+    test "rejects unknown or internal keys and malformed date_of_birth without 500", %{conn: conn} do
+      {_user, student} = student_fixture(%{student_id: "VERIFY-HARDENED"})
+
+      for bad_params <- [
+            %{"__struct__" => "Elixir.Dbservice.Users.Student"},
+            %{"nonexistent_atom_12345" => "value"},
+            %{"date_of_birth" => "not-a-valid-date"}
+          ] do
+        conn =
+          post(conn, ~p"/api/student/verify-student", %{
+            "student_id" => student.student_id,
+            "verification_params" => bad_params
+          })
+
+        assert %{"is_verified" => false} = json_response(conn, 200)
+      end
+    end
   end
 
   describe "create student" do
