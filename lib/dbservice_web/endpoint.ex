@@ -7,7 +7,9 @@ defmodule DbserviceWeb.Endpoint do
   @session_options [
     store: :cookie,
     key: "_dbservice_key",
-    signing_salt: "c6A3+hXg"
+    signing_salt: "c6A3+hXg",
+    http_only: true,
+    same_site: "Lax"
   ]
 
   socket "/live", Phoenix.LiveView.Socket, websocket: [connect_info: [session: @session_options]]
@@ -44,8 +46,6 @@ defmodule DbserviceWeb.Endpoint do
   plug Plug.MethodOverride
   plug Plug.Head
   plug Plug.Session, @session_options
-  plug CORSPlug
-  plug DbserviceWeb.AuthenticationMiddleware
 
   plug DbserviceWeb.Router
 end

@@ -1,47 +1,35 @@
 defmodule DbserviceWeb.AuthenticationMiddleware do
   @moduledoc """
-  This module provides a Plug middleware for handling API key-based authentication.
+  Plug middleware enforcing Bearer-token authentication on the `:api` router pipeline.
 
-  The middleware checks the 'Authorization' header of incoming HTTP requests to ensure that
-  it matches a predefined API key stored in the 'BEARER_TOKEN' environment variable.
+  Reads the expected token from runtime application config (`:dbservice, :bearer_token`,
+  falling back to the `BEARER_TOKEN` environment variable) on every request so `:prod`
+  compile-time plug initialization never captures a missing or stale secret.
 
-  If the API key is valid, the request is allowed to proceed; otherwise, a '401 Unauthorized'
-  response is sent, and further processing is halted.
+  Fails closed with `401 Unauthorized` when the configured token is unset/empty, the
+  `Authorization` header is missing or malformed, or the constant-time comparison fails.
   """
   import Plug.Conn
-  import Dotenvy
 
-  def init(_opts), do: %{}
-
-  # Public endpoints exempt from bearer-token auth. The ALB target group
-  # health check has no way to inject an auth header, so /api/health must
-  # respond on plain GETs; /api/health/ready is the DB-readiness probe used by
-  # external monitors, which likewise can't inject a token.
-  @public_paths ["/api/health", "/api/health/ready"]
+  def init(opts), do: opts
 
   def call(conn, _opts) do
-    source(["config/.env", System.get_env()])
-
-    # Only enforce Bearer-token auth for the JSON API.
-    # Browser routes (imports UI, swagger UI, live dashboard, etc.) should be protected
-    # via their own dedicated auth mechanisms at the router level.
-    cond do
-      conn.request_path in @public_paths ->
+    with expected when is_binary(expected) and expected != "" <- expected_token(),
+         ["Bearer " <> provided] when provided != "" <- get_req_header(conn, "authorization"),
+         true <- Plug.Crypto.secure_compare(provided, expected) do
+      conn
+    else
+      _ ->
         conn
+        |> send_resp(401, "Not Authorized")
+        |> halt()
+    end
+  end
 
-      String.starts_with?(conn.request_path, "/api") ->
-        api_key = get_req_header(conn, "authorization")
-
-        if api_key == ["Bearer " <> env!("BEARER_TOKEN", :string!)] do
-          conn
-        else
-          conn
-          |> send_resp(401, "Not Authorized")
-          |> halt()
-        end
-
-      true ->
-        conn
+  defp expected_token do
+    case Application.get_env(:dbservice, :bearer_token) do
+      nil -> System.get_env("BEARER_TOKEN")
+      token -> token
     end
   end
 end
