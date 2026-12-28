@@ -1,15 +1,6 @@
 defmodule DbserviceWeb.ImportController do
   use DbserviceWeb, :controller
   alias Dbservice.DataImport
-  import Plug.Conn
-
-  def admin_auth(conn, _params) do
-    # This endpoint requires basic auth via the dashboard_auth pipeline
-    # If auth is successful, set session variable and redirect back to imports/new
-    conn
-    |> put_session("admin_authenticated", true)
-    |> redirect(to: ~p"/imports/new")
-  end
 
   def create_dropout_import(conn, params) do
     # Extract import params from nested "import" key

@@ -461,34 +461,110 @@ defmodule Dbservice.DataImport do
     end
   end
 
+  @max_sheet_redirects 5
+  @google_sheets_host "docs.google.com"
+
   defp fetch_google_sheet(sheet_id, gid, token) do
     # Build URL with gid parameter if provided
     csv_url =
       if gid do
-        "https://docs.google.com/spreadsheets/d/#{sheet_id}/export?format=csv&id=#{sheet_id}&gid=#{gid}"
+        "https://#{@google_sheets_host}/spreadsheets/d/#{sheet_id}/export?format=csv&id=#{sheet_id}&gid=#{gid}"
       else
-        "https://docs.google.com/spreadsheets/d/#{sheet_id}/export?format=csv&id=#{sheet_id}"
+        "https://#{@google_sheets_host}/spreadsheets/d/#{sheet_id}/export?format=csv&id=#{sheet_id}"
       end
 
-    headers = [
-      {"Authorization", "Bearer #{token}"},
-      {"User-Agent", "Mozilla/5.0"},
-      {"Accept", "text/csv,application/csv"}
-    ]
+    fetch_google_sheet_url(csv_url, token, @max_sheet_redirects)
+  end
 
-    case HTTPoison.get(csv_url, headers, follow_redirect: true, max_redirects: 5) do
+  defp fetch_google_sheet_url(url, token, redirects_left) do
+    headers = google_sheet_headers(url, token)
+
+    case HTTPoison.get(url, headers, follow_redirect: false) do
       {:ok, %{status_code: 200, body: content}} when byte_size(content) > 0 ->
         {:ok, content}
+
+      {:ok, %{status_code: 200, body: ""}} ->
+        {:error, "Received empty response"}
+
+      {:ok, %{status_code: code, headers: resp_headers}}
+      when code in [301, 302, 303, 307, 308] ->
+        follow_sheet_redirect(url, resp_headers, token, redirects_left)
 
       {:ok, %{status_code: status_code}} ->
         {:error, "Unexpected status code: #{status_code}"}
 
-      {:ok, %{body: ""}} ->
-        {:error, "Received empty response"}
-
       {:error, %HTTPoison.Error{reason: reason}} ->
-        {:error, "HTTP request failed: #{reason}"}
+        {:error, "HTTP request failed: #{inspect(reason)}"}
     end
+  end
+
+  defp follow_sheet_redirect(_current_url, _resp_headers, _token, 0) do
+    {:error, "Too many redirects while fetching Google Sheet"}
+  end
+
+  defp follow_sheet_redirect(current_url, resp_headers, token, redirects_left) do
+    with location when is_binary(location) <- find_header(resp_headers, "location"),
+         {:ok, next_url} <- resolve_allowed_redirect_url(current_url, location) do
+      fetch_google_sheet_url(next_url, token, redirects_left - 1)
+    else
+      nil -> {:error, "Redirect response missing Location header"}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc false
+  def google_sheet_headers(url, token) when is_binary(url) and is_binary(token) do
+    base_headers = [
+      {"User-Agent", "Mozilla/5.0"},
+      {"Accept", "text/csv,application/csv"}
+    ]
+
+    case URI.parse(url) do
+      %URI{scheme: "https", host: host} when is_binary(host) ->
+        if String.downcase(host) == @google_sheets_host do
+          [{"Authorization", "Bearer #{token}"} | base_headers]
+        else
+          base_headers
+        end
+
+      _ ->
+        base_headers
+    end
+  end
+
+  @doc false
+  def resolve_allowed_redirect_url(current_url, location)
+      when is_binary(current_url) and is_binary(location) do
+    resolved = URI.merge(URI.parse(current_url), URI.parse(String.trim(location)))
+
+    if allowed_sheet_redirect_uri?(resolved) do
+      {:ok, URI.to_string(resolved)}
+    else
+      {:error, "Disallowed redirect host: #{inspect(resolved.host)}"}
+    end
+  end
+
+  defp allowed_sheet_redirect_uri?(%URI{scheme: "https", host: host})
+       when is_binary(host) and host != "" do
+    downcased = String.downcase(host)
+
+    downcased == @google_sheets_host or
+      (String.ends_with?(downcased, ".googleusercontent.com") and
+         downcased != ".googleusercontent.com")
+  end
+
+  defp allowed_sheet_redirect_uri?(_uri), do: false
+
+  defp find_header(headers, name) do
+    target = String.downcase(name)
+
+    Enum.find_value(headers, fn
+      {key, value} when is_binary(key) ->
+        if String.downcase(key) == target, do: value
+
+      _ ->
+        nil
+    end)
   end
 
   defp save_csv_file(content) do
@@ -504,30 +580,35 @@ defmodule Dbservice.DataImport do
     end
   end
 
-  defp extract_sheet_info(url) do
-    # First extract the sheet ID
+  @sheet_id_regex ~r/\A[a-zA-Z0-9_-]+\z/
+
+  @doc """
+  Extracts and validates a Google Sheets ID and optional `gid` from a sheet URL or raw ID.
+  """
+  def extract_sheet_info(url) when is_binary(url) do
     sheet_id =
-      cond do
-        Regex.match?(~r/spreadsheets\/d\/([a-zA-Z0-9-_]+)/, url) ->
-          [[_, id]] = Regex.scan(~r/spreadsheets\/d\/([a-zA-Z0-9-_]+)/, url)
+      case Regex.run(~r/spreadsheets\/d\/([^\/?#]+)/, url) do
+        [_, id] ->
           id
 
-        Regex.match?(~r/id=([a-zA-Z0-9-_]+)/, url) ->
-          [[_, id]] = Regex.scan(~r/id=([a-zA-Z0-9-_]+)/, url)
-          id
-
-        true ->
-          String.trim(url)
+        nil ->
+          case Regex.run(~r/(?:\A|[?&])id=([^&#]+)/, url) do
+            [_, id] -> id
+            nil -> String.trim(url)
+          end
       end
 
-    # Extract gid - prefer query parameter over fragment
     gid = extract_gid_from_url(url)
 
-    if is_binary(sheet_id) and byte_size(sheet_id) > 0 do
+    if Regex.match?(@sheet_id_regex, sheet_id) do
       {:ok, sheet_id, gid}
     else
       {:error, "Invalid sheet ID: #{inspect(sheet_id)}"}
     end
+  end
+
+  def extract_sheet_info(other) do
+    {:error, "Invalid sheet ID: #{inspect(other)}"}
   end
 
   # Extract gid from URL, safely handling cases with multiple gid occurrences
