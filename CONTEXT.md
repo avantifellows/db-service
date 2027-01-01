@@ -640,6 +640,32 @@ Session Note audit invariants, enforced by the database:
 Deploy order: this schema, then AI Mentorship Guide, then the LMS. There is no data
 migration.
 
+### Blended Learning Test Insights
+
+last_updated: 2026-12-16
+
+`20261217090000_add_blended_learning_test_insights` lets Blended Learning Mentors
+generate a Test Insight while logging a Conversation and attach it to that
+Conversation (purely additive, reversible; db-service owns only the DDL, `af_lms`
+reads and writes both columns directly over SQL):
+
+- `ai_test_insight_requests.source`: `text NOT NULL DEFAULT 'ai_test_insights'` with
+  CHECK `ati_requests_source_check` (`'ai_test_insights'` or `'blended_learning'`),
+  keeping physical-centre and Blended Learning requests isolated.
+- `ai_test_insight_requests.school_id`: `NOT NULL` dropped so Blended Learning
+  requests succeed even when a Mentee lacks a current school enrolment; physical-centre
+  requests still require `school_id` via CHECK `ati_requests_school_required_check`
+  (`source = 'blended_learning' OR school_id IS NOT NULL`). Rollback restores `NOT NULL`.
+- `blended_learning_conversations.insight_request_id`: nullable `bigint` with
+  composite FK `blended_learning_conversations_insight_request_id_fkey` on
+  (`insight_request_id`, `student_id`) -> `ai_test_insight_requests(id, student_id)`,
+  CHECK `bl_conversations_insight_request_check` (`insight_request_id IS NULL OR kind = 'conversation'`),
+  and partial unique index `bl_conversations_insight_request_unique` on
+  `insight_request_id WHERE insight_request_id IS NOT NULL` (at most one
+  Conversation per Test Insight).
+
+Deploy schema before the LMS changes that write these columns.
+
 ## Example Dialogue
 
 > **ETL engineer:** "Can I publish this Profile using the business Student ID?"
